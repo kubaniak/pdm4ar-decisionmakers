@@ -1,15 +1,6 @@
 """
-Geometry helpers for the spaceship planner.
-
-* The spaceship footprint is over-approximated by a few circles placed on its body x-axis.
-* Obstacles are represented analytically:
-    - circles (planets, and asteroids moving with constant world velocity),
-    - capsules / segments (the three bars of the docking station),
-    - half-planes (edges of the convex map boundary).
-* ``ObstacleSet.evaluate`` returns signed clearances g >= 0 (safe) and their gradients w.r.t.
-  (x, y, psi) and the final-time parameter p, used to linearise the constraints in SCvx.
-* ``ExactCollisionChecker`` checks the exact shapely footprint against the true obstacle shapes, used
-  to verify candidate trajectories.
+Geometry helpers: circle cover of the ship, analytic obstacles (circles, dock capsules, boundary half-planes) with
+gradients for the SCvx linearisation, and an exact shapely collision checker.
 """
 
 from __future__ import annotations
@@ -19,62 +10,51 @@ from dataclasses import dataclass, field
 import numpy as np
 import shapely
 from numpy.typing import NDArray
-from shapely.geometry import LineString, Point, Polygon
+from shapely.geometry import LineString, Point
 from shapely.geometry.base import BaseGeometry
 
 from dg_commons.sim.models.spaceship_structures import SpaceshipGeometry
 
 
 def wrap_angle(a):
+    """Wrap angle(s) to [-pi, pi)."""
     return (np.asarray(a) + np.pi) % (2 * np.pi) - np.pi
 
 
-# --------------------------------------------------------------------------------------------- ship model
 @dataclass(frozen=True)
 class ShipCircles:
-    offsets: NDArray  # (n_c,) positions of the circle centres along the body x axis
+    """Ship footprint as circles of equal radius along the body x axis."""
+
+    offsets: NDArray
     radius: float
 
     @property
     def n(self) -> int:
+        """Number of circles."""
         return len(self.offsets)
-
-    @property
-    def bounding_radius(self) -> float:
-        return float(np.max(np.abs(self.offsets)) + self.radius)
 
 
 def ship_circles(sg: SpaceshipGeometry, inflation: float = 1.25) -> ShipCircles:
-    """
-    Cover the spaceship polygon (rectangle [-l_r, l_f] x [-w, w] plus nose triangle up to l_f + l_c) with
-    circles of radius r = inflation * w along the body axis.
-    """
+    """Cover the hull [-l_r, l_f] x [-w, w] and the nose (up to l_f + l_c) with circles of radius inflation * w."""
     w = sg.w_half
     r = inflation * w
     h = np.sqrt(r**2 - w**2)  # half chord at |y| = w
     offsets = []
     c = -sg.l_r + h
-    # cover the full-width rectangle
     while True:
         offsets.append(c)
         if c + h >= sg.l_f:
             break
         c += 2 * h
-    # nose: the triangle narrows linearly to the tip at l_f + l_c
-    tip = sg.l_f + sg.l_c
-    c_nose = tip - r
+    c_nose = sg.l_f + sg.l_c - r
     if c_nose > offsets[-1]:
         offsets.append(c_nose)
     return ShipCircles(offsets=np.array(offsets), radius=float(r))
 
 
-def ship_polygon_coords(sg: SpaceshipGeometry) -> NDArray:
-    return np.array(sg.outline)[:-1]  # (n_pts, 2) body-frame outline without repeated point
-
-
 def ship_footprints(sg: SpaceshipGeometry, states: NDArray):
-    """Vectorised shapely polygons for states (N, >=3) [x, y, psi, ...]."""
-    body = ship_polygon_coords(sg)
+    """Shapely ship polygons for states (N, >=3) [x, y, psi, ...]."""
+    body = np.array(sg.outline)[:-1]
     c, s = np.cos(states[:, 2]), np.sin(states[:, 2])
     xs = states[:, 0:1] + c[:, None] * body[None, :, 0] - s[:, None] * body[None, :, 1]
     ys = states[:, 1:2] + s[:, None] * body[None, :, 0] + c[:, None] * body[None, :, 1]
@@ -83,43 +63,42 @@ def ship_footprints(sg: SpaceshipGeometry, states: NDArray):
     return shapely.polygons(coords)
 
 
-# --------------------------------------------------------------------------------------------- obstacles
 @dataclass
 class ObstacleSet:
+    """Analytic obstacles: moving circles, capsules and half-planes (free side n.q <= w - r)."""
+
     circ_c0: NDArray = field(default_factory=lambda: np.zeros((0, 2)))  # centres at t = 0
     circ_v: NDArray = field(default_factory=lambda: np.zeros((0, 2)))  # world velocities
-    circ_r: NDArray = field(default_factory=lambda: np.zeros(0))  # radii (incl. margins)
+    circ_r: NDArray = field(default_factory=lambda: np.zeros(0))
     seg_a: NDArray = field(default_factory=lambda: np.zeros((0, 2)))
     seg_b: NDArray = field(default_factory=lambda: np.zeros((0, 2)))
     seg_r: NDArray = field(default_factory=lambda: np.zeros(0))
     hp_n: NDArray = field(default_factory=lambda: np.zeros((0, 2)))  # outward unit normals
-    hp_w: NDArray = field(default_factory=lambda: np.zeros(0))  # n . q <= w - r is the free side
+    hp_w: NDArray = field(default_factory=lambda: np.zeros(0))
     hp_r: NDArray = field(default_factory=lambda: np.zeros(0))
 
     @property
     def n_obs(self) -> int:
+        """Total number of obstacles."""
         return len(self.circ_r) + len(self.seg_r) + len(self.hp_w)
 
     def evaluate(self, X: NDArray, p: float, t0: float, tau: NDArray, ship: ShipCircles):
         """
-        :param X: (>=3, K) states; rows x, y, psi are used.
-        :param p: trajectory duration, node k is at absolute time t0 + p * tau[k]
-        :return: g (M, K), dg/d[x, y, psi] (M, K, 3), dg/dp (M, K) with M = n_obs * n_circles,
-                 ordering obstacle-major (all ship circles of obstacle 0, then obstacle 1, ...).
+        Signed clearances g (M, K), gradients dg/d[x, y, psi] (M, K, 3) and dg/dp (M, K) for M = n_obs * n_circles
+        (obstacle-major). Node k is at absolute time t0 + p * tau[k].
         """
         K = X.shape[1]
         x, y, psi = X[0], X[1], X[2]
         c, s = np.cos(psi), np.sin(psi)
-        b = ship.offsets[:, None]  # (n_c, 1)
+        b = ship.offsets[:, None]
         q = np.stack([x[None] + b * c[None], y[None] + b * s[None]], axis=-1)  # (n_c, K, 2)
-        dq_dpsi = np.stack([-b * s[None], b * c[None]], axis=-1)  # (n_c, K, 2)
-        t = t0 + p * tau  # (K,)
+        dq_dpsi = np.stack([-b * s[None], b * c[None]], axis=-1)
+        t = t0 + p * tau
         rs = ship.radius
-
         gs, grads, gps = [], [], []
 
         def _pack(nrm, g, gp):
-            # nrm (n_o, n_c, K, 2) gradient of g wrt q
+            """Append g, its (x, y, psi) gradient from nrm = dg/dq, and dg/dp."""
             gpsi = np.sum(nrm * dq_dpsi[None], axis=-1)
             grad = np.concatenate([nrm, gpsi[..., None]], axis=-1)
             gs.append(g.reshape(-1, K))
@@ -127,8 +106,8 @@ class ObstacleSet:
             gps.append(gp.reshape(-1, K))
 
         if len(self.circ_r):
-            oc = self.circ_c0[:, None, :] + self.circ_v[:, None, :] * t[None, :, None]  # (n_o, K, 2)
-            diff = q[None] - oc[:, None]  # (n_o, n_c, K, 2)
+            oc = self.circ_c0[:, None, :] + self.circ_v[:, None, :] * t[None, :, None]
+            diff = q[None] - oc[:, None]
             dist = np.maximum(np.linalg.norm(diff, axis=-1), 1e-9)
             nrm = diff / dist[..., None]
             g = dist - (self.circ_r[:, None, None] + rs)
@@ -139,8 +118,7 @@ class ObstacleSet:
             ab = (self.seg_b - self.seg_a)[:, None, None, :]
             L2 = np.maximum(np.sum(ab**2, axis=-1), 1e-12)
             lam = np.clip(np.sum((q[None] - a) * ab, axis=-1) / L2, 0.0, 1.0)
-            cp = a + lam[..., None] * ab
-            diff = q[None] - cp
+            diff = q[None] - (a + lam[..., None] * ab)
             dist = np.maximum(np.linalg.norm(diff, axis=-1), 1e-9)
             nrm = diff / dist[..., None]
             g = dist - (self.seg_r[:, None, None] + rs)
@@ -157,7 +135,7 @@ class ObstacleSet:
 
 
 def boundary_halfplanes(corners: NDArray) -> tuple[NDArray, NDArray]:
-    """Outward normals n and offsets w (free side n.q <= w) of a convex polygon given by corners."""
+    """Outward normals n and offsets w (free side n.q <= w) of a convex polygon."""
     pts = np.asarray(corners, dtype=float)
     if np.allclose(pts[0], pts[-1]):
         pts = pts[:-1]
@@ -177,16 +155,15 @@ def boundary_halfplanes(corners: NDArray) -> tuple[NDArray, NDArray]:
 
 
 def dock_segments(goal) -> tuple[NDArray, NDArray]:
-    """Segments (base, two arms) of a DockingTarget, matching its plottable geometry."""
-    A, B, C, A1, A2, _ = goal.get_landing_constraint_points()
-    a = np.array([A1, A1, A2])
-    b = np.array([A2, B, C])
-    return a, b
+    """Endpoints (a, b) of the dock base and its two arms."""
+    _, B, C, A1, A2, _ = goal.get_landing_constraint_points()
+    return np.array([A1, A1, A2]), np.array([A2, B, C])
 
 
-# --------------------------------------------------------------------------------------------- exact check
 @dataclass
 class ExactCollisionChecker:
+    """Exact clearance between the ship polygon and the true obstacle shapes."""
+
     sg: SpaceshipGeometry
     static_geoms: list[BaseGeometry]
     asteroid_c0: NDArray
@@ -194,30 +171,22 @@ class ExactCollisionChecker:
     asteroid_r: NDArray
 
     def clearance(self, states: NDArray, times: NDArray) -> NDArray:
-        """Minimum distance between the exact spaceship footprint and any obstacle, per sample."""
+        """Minimum distance to any obstacle per sample (negative distances are not resolved)."""
         polys = ship_footprints(self.sg, states)
         dmin = np.full(len(states), np.inf)
         for geom in self.static_geoms:
             dmin = np.minimum(dmin, shapely.distance(polys, geom))
         for c0, v, r in zip(self.asteroid_c0, self.asteroid_v, self.asteroid_r):
-            centres = c0[None] + v[None] * np.asarray(times)[:, None]
-            pts = shapely.points(centres)
+            pts = shapely.points(c0[None] + v[None] * np.asarray(times)[:, None])
             dmin = np.minimum(dmin, shapely.distance(polys, pts) - r)
         return dmin
 
 
 def static_geometries(planets: dict, boundary_corners: NDArray | None, dock_geom: BaseGeometry | None):
-    geoms: list[BaseGeometry] = []
-    for pl in planets.values():
-        geoms.append(Point(pl.center).buffer(pl.radius))
+    """Shapely geometries of planets, map boundary and dock."""
+    geoms: list[BaseGeometry] = [Point(pl.center).buffer(pl.radius) for pl in planets.values()]
     if boundary_corners is not None:
         geoms.append(LineString(boundary_corners))
     if dock_geom is not None:
         geoms.append(dock_geom)
     return geoms
-
-
-def polygon_contains_ship(circles: ShipCircles, sg: SpaceshipGeometry) -> bool:
-    """True if the union of the covering circles contains the spaceship polygon (sanity check)."""
-    union = shapely.union_all([Point(o, 0.0).buffer(circles.radius, quad_segs=64) for o in circles.offsets])
-    return union.buffer(1e-4).contains(Polygon(sg.outline))

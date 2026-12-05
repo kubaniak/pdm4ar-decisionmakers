@@ -4,6 +4,8 @@ from dg_commons.sim.models.spaceship_structures import SpaceshipGeometry, Spaces
 
 
 class SpaceshipDyn:
+    """Symbolic spaceship dynamics in normalized time, with Jacobians for SCvx."""
+
     sg: SpaceshipGeometry
     sp: SpaceshipParameters
 
@@ -21,6 +23,7 @@ class SpaceshipDyn:
     F: spy.Function
 
     def __init__(self, sg: SpaceshipGeometry, sp: SpaceshipParameters):
+        """Create state [x y psi vx vy dpsi delta m], input [thrust ddelta] and parameter [t_f] symbols."""
         self.sg = sg
         self.sp = sp
 
@@ -42,12 +45,8 @@ class SpaceshipDyn:
         x, y, psi, vx, vy, dpsi, delta, m = self.x
         thrust, ddelta = self.u
         t_f = self.p[0]
+        l_r, Iz, C_T = self.sg.l_r, self.sg.Iz, self.sp.C_T
 
-        l_r = self.sg.l_r
-        Iz = self.sg.Iz
-        C_T = self.sp.C_T
-
-        # Nominal dynamics in physical time (body-frame velocities, rotating-frame terms)
         f_phys = spy.Matrix(
             [
                 vx * spy.cos(psi) - vy * spy.sin(psi),
@@ -60,8 +59,7 @@ class SpaceshipDyn:
                 -C_T * spy.Abs(thrust),
             ]
         )
-        # Normalized time tau = t / t_f  ->  dX/dtau = t_f * f(X, U)
-        f = t_f * f_phys
+        f = t_f * f_phys  # dX/dtau = t_f * f(X, U)
 
         # Jacobians and matrices of the system (don't need to change)
         A = f.jacobian(self.x)

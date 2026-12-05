@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Optional, Sequence
+from typing import Sequence
 
 import numpy as np
 from shapely.geometry import LineString
@@ -14,8 +14,7 @@ from dg_commons.sim.models.spaceship import SpaceshipCommands, SpaceshipState
 from dg_commons.sim.models.spaceship_structures import SpaceshipGeometry, SpaceshipParameters
 
 from pdm4ar.exercises.ex13.geometry import wrap_angle
-from pdm4ar.exercises.ex13.planner import Plan, SpaceshipPlanner
-from pdm4ar.exercises.ex13.planner import SolverParameters
+from pdm4ar.exercises.ex13.planner import Plan, SolverParameters, SpaceshipPlanner
 from pdm4ar.exercises.ex13.tracker import TrackerParams, TVLQRTracker
 from pdm4ar.exercises_def.ex13.goal import SpaceshipTarget, DockingTarget
 from pdm4ar.exercises_def.ex13.utils_params import PlanetParams, AsteroidParams
@@ -24,34 +23,30 @@ from pdm4ar.exercises_def.ex13.utils_plot import plot_traj
 
 # HINT: as a good practice we suggest to use the config class to centralise activation of the debugging options
 class Config:
+    """Debug switches."""
+
     PLOT = False  # Optional planned/actual trajectory debugging (adds runtime).
     VERBOSE = False
 
 
 @dataclass(frozen=True)
 class MyAgentParams:
-    """
-    Replanning policy: the TV-LQR tracker absorbs small deviations; when the tracking error exceeds one
-    of these thresholds (e.g. during an external disturbance), a new SCvx plan is computed from the
-    measured state, warm-started from the current plan.
-    """
+    """Replanning policy: TV-LQR absorbs small errors, larger ones (or a predicted collision) trigger SCvx."""
 
     replan_pos_err: float = 0.35  # [m]
     replan_psi_err: float = 0.3  # [rad]
     replan_vel_err: float = 0.35  # [m/s]
-    min_replan_interval: float = 0.8  # [s] between two replanning attempts
-    plan_end_grace: float = 0.3  # [s] after the end of the plan before replanning to the goal
-    # predicted-safety check: closed-loop rollout of the tracker (with the estimated disturbance assumed to
-    # persist for its estimated remaining duration) and exact clearance of the predicted trajectory
+    min_replan_interval: float = 0.8  # [s]
+    plan_end_grace: float = 0.3  # [s] past plan end before replanning
     safety_check_interval: float = 0.3  # [s]
     safety_horizon: float = 6.0  # [s]
     safety_min_clearance: float = 0.05  # [m]
-    safety_err_trigger: float = 0.08  # [m] only check when the tracking error or the disturbance is noticeable
-    # an observed disturbance burst is assumed to last nominal_burst in total (public example: 2.5 s), and at
-    # least / at most these remaining durations when planning and predicting
-    nominal_burst: float = 2.5
-    min_remaining_burst: float = 0.5
-    max_remaining_burst: float = 2.0
+    safety_err_trigger: float = 0.08  # [m] check safety only above this tracking error
+    nominal_burst: float = 2.5  # [s] assumed total disturbance duration
+    min_remaining_burst: float = 0.5  # [s]
+    max_remaining_burst: float = 2.5  # [s]
+    onset_replan_acc: float = 0.05  # [m/s^2] replan at disturbance onset above this
+    onset_replan_alpha: float = 0.03  # [rad/s^2]
 
 
 class SpaceshipAgent(Agent):
@@ -112,14 +107,11 @@ class SpaceshipAgent(Agent):
         self.goal_state = init_sim_obs.goal.target
         self.goal_tols = (self.goal.pos_tol, self.goal.vel_tol, self.goal.dir_tol)
 
-        # Map boundary (LineString among the static obstacles); planets come from the constructor and
-        # the dock geometry from the goal (DockingTarget is a subclass of SpaceshipTarget).
-        boundary = None
+        boundary = None  # map boundary is the LineString among the static obstacles
         if init_sim_obs.dg_scenario is not None:
             for so in init_sim_obs.dg_scenario.static_obstacles:
                 if isinstance(so.shape, LineString):
                     boundary = np.array(so.shape.coords)
-        dock = self.goal if isinstance(self.goal, DockingTarget) else None
 
         self.planner = SpaceshipPlanner(
             planets=self.planets,
@@ -127,7 +119,7 @@ class SpaceshipAgent(Agent):
             sg=self.sg,
             sp=self.sp,
             boundary_corners=boundary,
-            dock=dock,
+            dock=self.goal if isinstance(self.goal, DockingTarget) else None,
             params=SolverParameters(),
         )
         self.tracker = TVLQRTracker(
@@ -139,11 +131,9 @@ class SpaceshipAgent(Agent):
         )
 
         plan = self.planner.plan_initial(self.init_state, self.goal_state, self.goal_tols, t0=0.0)
-        self.plans: list[Plan] = []
         self.last_replan_t = -np.inf
         self.last_safety_check_t = -np.inf
         self.dist_start = None
-        self.n_replans = 0
         self._set_plan(plan)
         if Config.VERBOSE:
             print(
@@ -152,8 +142,8 @@ class SpaceshipAgent(Agent):
             )
 
     def _set_plan(self, plan: Plan):
+        """Make `plan` the tracked reference."""
         self.plan = plan
-        self.plans.append(plan)
         self.tracker.set_plan(plan)
         self.cmds_plan, self.state_traj = plan.to_sequences()
 
@@ -180,7 +170,7 @@ class SpaceshipAgent(Agent):
         if Config.PLOT and int(10 * sim_obs.time) % 25 == 0:
             plot_traj(self.state_traj, self.actual_trajectory)
 
-        self.tracker.observe(t, x)  # disturbance estimate from the last step's prediction residual
+        self.tracker.observe(t, x)
         if np.any(self.tracker.d_hat != 0.0):
             if self.dist_start is None:
                 self.dist_start = t - self.tracker.params.dt
@@ -195,11 +185,19 @@ class SpaceshipAgent(Agent):
         return SpaceshipCommands(thrust=float(u[0]), ddelta=float(u[1]))
 
     def _needs_replan(self, t: float, x: np.ndarray) -> bool:
+        """True if the plan ended, the tracking error is large, or a collision is predicted."""
         P = self.params
         if t - self.last_replan_t < P.min_replan_interval:
             return False
         if t > self.plan.t_end + P.plan_end_grace:
-            return True  # plan finished but the goal was not reached
+            return True
+        d = self.tracker.d_hat
+        if (
+            self.dist_start is not None
+            and self.last_replan_t < self.dist_start
+            and (np.linalg.norm(d[:2]) > P.onset_replan_acc or abs(d[2]) > P.onset_replan_alpha)
+        ):
+            return True  # disturbance onset
         e = self.tracker.error(t, x)
         if (
             np.linalg.norm(e[0:2]) > P.replan_pos_err
@@ -214,7 +212,7 @@ class SpaceshipAgent(Agent):
         return False
 
     def _predicted_clearance(self, t: float, x: np.ndarray) -> float:
-        """Exact clearance of the predicted closed-loop trajectory under the current plan."""
+        """Exact min clearance of the predicted closed-loop trajectory under the current plan."""
         P = self.params
         t_end = min(self.plan.t_end, t + P.safety_horizon)
         if t_end - t < 0.2:
@@ -224,18 +222,21 @@ class SpaceshipAgent(Agent):
         return float(np.min(self.planner.checker.clearance(xs, ts)))
 
     def _remaining_burst(self, t: float) -> float:
+        """Estimated remaining duration of the current disturbance burst."""
         P = self.params
         if self.dist_start is None:
             return 0.0
         return float(np.clip(P.nominal_burst - (t - self.dist_start), P.min_remaining_burst, P.max_remaining_burst))
 
     def _continuous_heading(self, t: float, x: np.ndarray) -> np.ndarray:
+        """Copy of `x` with heading unwrapped next to the plan's heading."""
         x_c = x.copy()
         psi_ref = self.plan.x_at(t)[2]
         x_c[2] = psi_ref + wrap_angle(x[2] - psi_ref)
         return x_c
 
     def _replan(self, t: float, x: np.ndarray):
+        """Replan from the measured state and switch only to a feasible (or safer, consistent) plan."""
         self.last_replan_t = t
         P = self.params
         rollout = None
@@ -249,26 +250,30 @@ class SpaceshipAgent(Agent):
             ts, xs, _ = rollout
             horizon = ts <= t + P.safety_horizon
             current_clearance = float(np.min(self.planner.checker.clearance(xs[horizon], ts[horizon])))
-        urgent = current_clearance <= 0.0
         disturbance = None
         if np.any(self.tracker.d_hat != 0.0):
             disturbance = (self.tracker.d_hat.copy(), self._remaining_burst(t))
         new = self.planner.replan(
-            x, t, self.goal_state, self.goal_tols, prev=self.plan, rollout=rollout, urgent=urgent,
+            x,
+            t,
+            self.goal_state,
+            self.goal_tols,
+            prev=self.plan,
+            rollout=rollout,
+            urgent=current_clearance <= 0.0,
             disturbance=disturbance,
         )
-        consistent = new is not None and new.max_defect < 0.02 and new.min_clearance > 0.0
-        # take a feasible plan; otherwise a dynamically consistent, collision-free one if it is safer than going on
-        accept = new is not None and (
-            new.feasible
-            or (consistent and (plan_over or new.min_clearance > min(current_clearance, P.safety_min_clearance)))
+        if new is None:
+            return
+        consistent = new.max_defect < 0.02 and new.min_clearance > 0.0
+        accept = new.feasible or (
+            consistent and (plan_over or new.min_clearance > min(current_clearance, P.safety_min_clearance))
         )
         if Config.VERBOSE:
             print(
                 f"[agent] t={t:.1f} replan {new.label}: tf={new.tf:.2f}s feasible={new.feasible} "
-                f"it={new.iterations} {new.solve_time:.2f}s clearance={new.min_clearance:.3f} defect={new.max_defect:.3g} "
-                f"viol={new.max_violation:.3g} conv={new.converged} accepted={accept}"
+                f"it={new.iterations} {new.solve_time:.2f}s clearance={new.min_clearance:.3f} "
+                f"defect={new.max_defect:.3g} viol={new.max_violation:.3g} conv={new.converged} accepted={accept}"
             )
         if accept:
-            self.n_replans += 1
             self._set_plan(new)

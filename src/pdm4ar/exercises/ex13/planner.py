@@ -33,75 +33,93 @@ from pdm4ar.exercises_def.ex13.utils_params import AsteroidParams, PlanetParams
 
 @dataclass(frozen=True)
 class SolverParameters:
-    """
-    Definition space for SCvx parameters.
-    """
+    """SCvx, objective, margin and initial-guess parameters."""
 
     # Cvxpy solver parameters
     solver: str = "CLARABEL"  # specify solver to use
     verbose_solver: bool = False  # if True, the optimization steps are shown
-    max_iterations: int = 40  # max SCvx iterations for the initial plan
-    replan_max_iterations: int = 12  # max SCvx iterations when replanning online
-    replan_time_budget: float = 2.0  # [s] wall-clock budget of an online replan
-    urgent_time_budget: float = 5.0  # [s] budget when the current plan is predicted to collide
-    urgent_time_scales: tuple = (1.0, 1.4, 0.75)  # duration scalings of fresh guesses when urgent
-    init_extra_time_scales: tuple = (1.4, 0.75, 1.8)  # extra initial candidates if none is feasible
+    # solver (name, value) options: subproblems need no 1e-8 accuracy
+    solver_opts: tuple = (("tol_gap_abs", 1e-6), ("tol_gap_rel", 1e-6), ("tol_feas", 1e-6))
+    max_iterations: int = 40  # initial plan
+    # replanning: budgets in SCvx iterations (machine independent)
+    replan_max_iterations: int = 12  # per attempt
+    replan_iter_budget: int = 60
+    urgent_iter_budget: int = 96  # collision predicted
+    replan_wall_cap: float = 30.0  # [s] safety cap
+    replan_time_scales: tuple = (0.65, 1.0)  # fresh-guess durations
+    urgent_time_scales: tuple = (0.65, 1.0)
+    # emergency replan with full actuator limits (urgent, nothing acceptable)
+    emergency_iter_budget: int = 24
+    emergency_scales: tuple = (1.0, 1.3)
+    emergency_limit_frac: float = 0.98
+    # initial multi-start (SCvx keeps the duration near the guess)
+    init_time_scales: tuple = (1.0, 0.8, 0.65, 0.5)
+    init_extra_time_scales: tuple = (1.4, 1.8, 0.4)  # only if none is feasible
+    init_time_budget: float = 90.0  # [s]
 
-    # SCvx penalty weights
-    lambda_nu: float = 1e5  # virtual control (dynamics defect) weight, >> obstacle slack weight
-    lambda_s: float = 1e4  # obstacle slack weight
-    lambda_v: float = 1e3  # velocity-box slack weight (soft: preferred over dynamics defects)
+    # penalties: dynamics defect >> obstacle slack >> velocity slack
+    lambda_nu: float = 1e5
+    lambda_s: float = 1e4
+    lambda_v: float = 1e3
 
-    # Objective weights, mirroring the score: duration/3 + distance/5 + mean|thrust|  (x10)
+    # objective (mirrors the score) and smoothing
     w_time: float = 10.0 / 3.0
     w_effort: float = 10.0
     w_dist: float = 2.0
-    w_ddelta: float = 0.02  # smoothness regularisation of the nozzle rate
-    w_dthrust: float = 0.05  # smoothness regularisation of the thrust
+    w_ddelta: float = 0.02
+    w_dthrust: float = 0.05
 
-    # Trust region
-    tr_radius: float = 5.0  # initial trust region radius
-    min_tr_radius: float = 1e-3  # min trust region radius
-    max_tr_radius: float = 50.0  # max trust region radius
+    # trust region
+    tr_radius: float = 5.0
+    min_tr_radius: float = 1e-3
+    max_tr_radius: float = 50.0
     rho_0: float = 0.0
     rho_1: float = 0.25
     rho_2: float = 0.9
     alpha: float = 2.0  # div factor trust region update
-    beta: float = 2.0  # mult factor trust region update
+    beta: float = 2.0  # grow factor
     tr_scale_x: tuple = (1.0, 1.0, 0.5, 0.5, 0.5, 0.5, 0.3, 0.1)
     tr_scale_u: tuple = (1.0, 0.5)
     tr_scale_p: float = 2.0
 
-    check_dynamics: bool = True  # compare the SymPy model with the simulator model at start-up
+    check_dynamics: bool = False  # compare SymPy model with simulator at start-up (debug only, warns on mismatch)
 
     # Discretization constants
     K: int = 50  # number of discretization steps
     N_sub: int = 5  # RK4 sub-steps per interval
-    stop_crit: float = 1e-3  # relative predicted-decrease stopping criterion
+    stop_crit: float = 1e-3  # relative predicted decrease
 
-    # Margins keeping control authority for the feedback tracker
+    # limit margins (leave authority to the tracker)
     thrust_margin: float = 0.85
     ddelta_margin: float = 0.9
     delta_margin: float = 0.85
     vel_margin: float = 0.95
 
-    # Obstacle inflation [m] (on top of the circle cover of the spaceship)
+    obs_select: int = 16  # linearised obstacle pairs per node (0 = all)
+    # replans: margins ramp up from (1 - relax) over the first nodes, see _set_violation_allowance
+    viol_relax_nodes: int = 6
+    replan_margin_relax: float = 0.7
+    # replans: acceptance of margin-infeasible but consistent plans, see _acceptable
+    safe_clearance: float = 0.12  # [m]
+    accept_violation: float = 0.1  # [m]
+
+    # obstacle inflation [m]
     planet_margin: float = 0.12
     asteroid_margin: float = 0.3
     dock_margin: float = 0.06
     boundary_margin: float = 0.1
 
-    # Terminal set as a fraction of the goal tolerances
+    # terminal set as fraction of the goal tolerances
     term_pos_frac: float = 0.3
     term_vel_frac: float = 0.3
     term_dir_frac: float = 0.3
 
-    p_min: float = 0.5  # minimum trajectory duration
-    t_max: float = 59.0  # trajectories must end before this absolute time
-    max_defect: float = 2e-2  # dynamics defect accepted for a feasible plan
-    max_violation: float = 2e-2  # obstacle violation accepted for a feasible plan [m]
+    p_min: float = 0.5  # [s] min duration
+    t_max: float = 59.0  # [s] latest absolute end time
+    max_defect: float = 2e-2  # feasibility tolerances
+    max_violation: float = 2e-2  # [m]
 
-    # Initial guess
+    # initial guess
     grid_res: float = 0.25
     guess_clearance: float = 1.0
     predock_dist: float = 3.0
@@ -109,6 +127,8 @@ class SolverParameters:
 
 @dataclass
 class Plan:
+    """Trajectory from absolute time t0 over duration tf, with nodes (X, U) and dense states for tracking."""
+
     t0: float
     tf: float  # duration
     X: NDArray  # (8, K)
@@ -124,31 +144,37 @@ class Plan:
     min_clearance: float = -np.inf
     solve_time: float = 0.0
     label: str = ""
-    disturbance: Optional[tuple] = None  # (d, duration) assumed by the plan from t0
+    disturbance: Optional[tuple] = None  # (d, duration) assumed from t0
 
     def disturbance_at(self, t: float) -> NDArray:
+        """Disturbance assumed by the plan at time t."""
         if self.disturbance is None or not (self.t0 <= t < self.t0 + self.disturbance[1]):
             return np.zeros(3)
         return np.asarray(self.disturbance[0], dtype=float)
 
     @property
     def t_end(self) -> float:
+        """Absolute end time."""
         return self.t0 + self.tf
 
     @property
     def node_times(self) -> NDArray:
+        """Absolute times of the K nodes."""
         return self.t0 + self.tf * np.linspace(0.0, 1.0, self.X.shape[1])
 
     def u_at(self, t: float) -> NDArray:
+        """FOH input at time t."""
         tn = self.node_times
         t = float(np.clip(t, tn[0], tn[-1]))
         return np.array([np.interp(t, tn, self.U[i]) for i in range(self.U.shape[0])])
 
     def x_at(self, t: float) -> NDArray:
+        """Interpolated dense state at time t."""
         t = float(np.clip(t, self.dense_t[0], self.dense_t[-1]))
         return np.array([np.interp(t, self.dense_t, self.dense_x[:, i]) for i in range(self.dense_x.shape[1])])
 
     def to_sequences(self, horizon: float = 61.0):
+        """Commands and states as DgSampledSequences, held until `horizon`."""
         tn = self.node_times
         commands = [SpaceshipCommands(*u) for u in self.U.T]
         cmd_t = list(tn)
@@ -166,10 +192,7 @@ class Plan:
 
 
 class SpaceshipPlanner:
-    """
-    SCvx trajectory planner (Mao et al. 2018 / Malyuta et al. 2021) for the spaceship with
-    free final time, static planets, linearly moving asteroids, dock structure and map boundary.
-    """
+    """Free-final-time SCvx planner avoiding planets, moving asteroids, the dock and the map boundary."""
 
     planets: dict[PlayerName, PlanetParams]
     asteroids: dict[PlayerName, AsteroidParams]
@@ -188,6 +211,7 @@ class SpaceshipPlanner:
         dock=None,
         params: Optional[SolverParameters] = None,
     ):
+        """Build dynamics, obstacles, guess graph and the parametrised convex subproblem."""
         self.planets = planets
         self.asteroids = asteroids
         self.sg = sg
@@ -196,36 +220,39 @@ class SpaceshipPlanner:
         self.boundary_corners = None if boundary_corners is None else np.asarray(boundary_corners, dtype=float)
         self.dock = dock
         self.debug = False
-        self.disturbance = None  # (d, duration) assumed to act from the start of the plan being optimised
+        self.disturbance = None  # (d, duration) from the start of the plan being optimised
+        self.viol_allow = None  # (M_all, K) obstacle-margin allowance in replans
 
-        # Spaceship dynamics (SymPy model, checked against the simulator model)
         self.spaceship = SpaceshipDyn(self.sg, self.sp)
         if self.params.check_dynamics:
             reference = FirstOrderHold(self.spaceship, 3, 2)
-            if not reference.check_dynamics():
-                raise ValueError("Dynamics check failed: SpaceshipDyn.get_dynamics() differs from the simulator.")
+            try:
+                ok = reference.check_dynamics()
+            except Exception as exc:  # never abort an episode because of a debug check
+                ok = False
+                print(f"[planner] WARNING: dynamics check raised {exc!r}")
+            if not ok:
+                print("[planner] WARNING: SpaceshipDyn.get_dynamics() differs from the simulator model.")
         self.n_x, self.n_u, self.n_p = self.spaceship.n_x, self.spaceship.n_u, self.spaceship.n_p
 
-        # Fast vectorised discretization
         self.K = self.params.K
         self.tau = np.linspace(0.0, 1.0, self.K)
         self.integrator = BatchFirstOrderHold(sg.l_r, sg.Iz, sp.C_T, self.K, self.params.N_sub)
 
-        # Geometry
         self.circles: ShipCircles = ship_circles(sg)
         self.obstacles = self._build_obstacles()
-        self.M = self.obstacles.n_obs * self.circles.n
+        self.M_all = self.obstacles.n_obs * self.circles.n
+        self.M = min(self.params.obs_select, self.M_all) if self.params.obs_select > 0 else self.M_all
         self.checker = self._build_checker()
         self._build_grid()
 
-        # Bounds
         P = self.params
         self.thrust_lim = (sp.thrust_limits[0] * P.thrust_margin, sp.thrust_limits[1] * P.thrust_margin)
         self.ddelta_lim = (sp.ddelta_limits[0] * P.ddelta_margin, sp.ddelta_limits[1] * P.ddelta_margin)
         self.delta_lim = (sp.delta_limits[0] * P.delta_margin, sp.delta_limits[1] * P.delta_margin)
         self.vel_lim = (sp.vx_limits[0] * P.vel_margin, sp.vx_limits[1] * P.vel_margin)
 
-        # Cvx problem (DPP: compiled once, re-solved with new parameter values)
+        # DPP problem: compiled once, re-solved with new parameter values
         self.variables = self._get_variables()
         self.problem_parameters = self._get_problem_parameters()
         constraints = self._get_constraints()
@@ -234,8 +261,8 @@ class SpaceshipPlanner:
 
         self.X_bar, self.U_bar, self.p_bar = self.initial_guess()
 
-    # ================================================================================================ setup
     def _build_obstacles(self) -> ObstacleSet:
+        """Analytic obstacles with margins (planets and asteroids first, then dock, then boundary)."""
         P = self.params
         obs = ObstacleSet()
         c0, v, r = [], [], []
@@ -262,9 +289,17 @@ class SpaceshipPlanner:
             obs.hp_n, obs.hp_w = n, w
             obs.hp_r = np.full(len(w), P.boundary_margin)
         self.n_planets = len(self.planets)
+        margins = (
+            [P.planet_margin] * len(self.planets)
+            + [P.asteroid_margin] * len(self.asteroids)
+            + [P.dock_margin] * len(obs.seg_r)
+            + [P.boundary_margin] * len(obs.hp_w)
+        )
+        self.pair_margin = np.repeat(np.array(margins, dtype=float), self.circles.n)  # same order as evaluate()
         return obs
 
     def _build_checker(self) -> ExactCollisionChecker:
+        """Exact checker on the true obstacle shapes."""
         dock_geom = self.dock.get_plottable_geometry() if self.dock is not None else None
         geoms = static_geometries(self.planets, self.boundary_corners, dock_geom)
         n_p = self.n_planets
@@ -277,24 +312,28 @@ class SpaceshipPlanner:
         )
 
     def _get_variables(self) -> dict:
+        """Decision variables: X, U, p, virtual control nu and slacks."""
         K, M = self.K, self.M
         variables = {
             "X": cvx.Variable((self.n_x, K)),
             "U": cvx.Variable((self.n_u, K)),
             "p": cvx.Variable(self.n_p),
             "nu": cvx.Variable((self.n_x, K - 1)),
-            "s_v": cvx.Variable(nonneg=True),  # soft velocity-box slack (exact penalty)
+            "s_v": cvx.Variable(nonneg=True),  # velocity-box slack
         }
         if M > 0:
             variables["s"] = cvx.Variable((1, K), nonneg=True)  # one obstacle slack per node
         return variables
 
     def _get_problem_parameters(self) -> dict:
+        """CVXPY parameters updated every SCvx iteration."""
         K, M, nx, nu = self.K, self.M, self.n_x, self.n_u
         pp = {
             "init_state": cvx.Parameter(nx),
             "u0_lb": cvx.Parameter(nu),
             "u0_ub": cvx.Parameter(nu),
+            "u_lb": cvx.Parameter(nu),
+            "u_ub": cvx.Parameter(nu),
             "p_lb": cvx.Parameter(nonneg=True),
             "p_ub": cvx.Parameter(nonneg=True),
             "v_lb": cvx.Parameter(),
@@ -323,13 +362,14 @@ class SpaceshipPlanner:
         return pp
 
     def _get_constraints(self) -> list[cvx.Constraint]:
+        """Linearised dynamics, limits, terminal set, linearised obstacles and trust region."""
         X, U, p, nu = self.variables["X"], self.variables["U"], self.variables["p"], self.variables["nu"]
         pp = self.problem_parameters
         K, M, nx = self.K, self.M, self.n_x
         ones_x = np.ones((nx, 1))
         P = self.params
 
-        # discretized linear dynamics x_{k+1} = A x_k + B- u_k + B+ u_{k+1} + F p + r + nu
+        # x_{k+1} = A x_k + B- u_k + B+ u_{k+1} + F p + r + nu
         rhs = pp["r"] + nu + cvx.multiply(pp["F"], p[0])
         for j in range(nx):
             rhs = rhs + cvx.multiply(pp["A"][j], ones_x @ X[j : j + 1, :-1])
@@ -343,10 +383,10 @@ class SpaceshipPlanner:
             U[:, 0] >= pp["u0_lb"],
             U[:, 0] <= pp["u0_ub"],
             U[:, K - 1] == 0,
-            U[0, :] >= self.thrust_lim[0],
-            U[0, :] <= self.thrust_lim[1],
-            U[1, :] >= self.ddelta_lim[0],
-            U[1, :] <= self.ddelta_lim[1],
+            U[0, :] >= pp["u_lb"][0],
+            U[0, :] <= pp["u_ub"][0],
+            U[1, :] >= pp["u_lb"][1],
+            U[1, :] <= pp["u_ub"][1],
             X[6, 1:] >= pp["d_lb"],
             X[6, 1:] <= pp["d_ub"],
             X[3:5, 1:] >= pp["v_lb"] - self.variables["s_v"],
@@ -354,14 +394,13 @@ class SpaceshipPlanner:
             X[7, :] >= self.sp.m_v,
             p >= pp["p_lb"],
             p <= pp["p_ub"],
-            # terminal set inside the goal tolerances
             cvx.norm(X[0:2, K - 1] - pp["goal_xy"], 2) <= pp["r_pos"],
             cvx.abs(X[2, K - 1] - pp["goal_psi"]) <= pp["r_psi"],
             cvx.norm(X[3:5, K - 1] - pp["goal_v"], 2) <= pp["r_vel"],
             X[5, K - 1] == 0,
         ]
 
-        # linearised obstacle avoidance  h + Gx x + Gy y + Gpsi psi + Gp p + s >= 0
+        # h + Gx x + Gy y + Gpsi psi + Gp p + s >= 0
         if M > 0:
             ones_m = np.ones((M, 1))
             g_lin = (
@@ -373,7 +412,7 @@ class SpaceshipPlanner:
             )
             constraints.append(g_lin + ones_m @ self.variables["s"] >= 0)
 
-        # trust region (scaled, per node)
+        # scaled per-node trust region
         Wx = np.tile((1.0 / np.array(P.tr_scale_x))[:, None], (1, K))
         Wu = np.tile((1.0 / np.array(P.tr_scale_u))[:, None], (1, K))
         tr = (
@@ -385,6 +424,7 @@ class SpaceshipPlanner:
         return constraints
 
     def _get_objective(self) -> Union[cvx.Minimize, cvx.Maximize]:
+        """Time, effort, distance and smoothness cost plus exact penalties."""
         X, U, p, nu = self.variables["X"], self.variables["U"], self.variables["p"], self.variables["nu"]
         P = self.params
         K = self.K
@@ -401,8 +441,8 @@ class SpaceshipPlanner:
             obj = obj + P.lambda_s * cvx.sum(self.variables["s"])
         return cvx.Minimize(obj)
 
-    # ================================================================================================ costs
     def _objective_np(self, X, U, p) -> float:
+        """Objective without penalties (numpy)."""
         P = self.params
         return float(
             P.w_time * p[0]
@@ -417,6 +457,8 @@ class SpaceshipPlanner:
         disc = self.integrator.calculate_discretization(X, U, p, disturbance=self.disturbance)
         defect = disc["x_next"].T - X[:, 1:]
         g, grad, gp = self.obstacles.evaluate(X, float(p[0]), t0, self.tau, self.circles)
+        if self.viol_allow is not None:
+            g = g + self.viol_allow
         viol = np.maximum(0.0, -g)
         P = self.params
         node_viol = np.max(viol, axis=0) if viol.size else np.zeros(1)
@@ -440,6 +482,7 @@ class SpaceshipPlanner:
         }
 
     def _populate(self, X, U, p, ev, eta):
+        """Load linearisation, reference and trust radius into the CVXPY parameters."""
         pp = self.problem_parameters
         d = ev["disc"]
         for j in range(self.n_x):
@@ -451,6 +494,11 @@ class SpaceshipPlanner:
         pp["r"].value = d["r"].T
         if self.M > 0:
             g, grad, gp = ev["g"], ev["grad"], ev["gp"]
+            if self.M < g.shape[0]:  # keep the M closest pairs at every node
+                idx = np.argpartition(g, self.M - 1, axis=0)[: self.M]
+                g = np.take_along_axis(g, idx, axis=0)
+                gp = np.take_along_axis(gp, idx, axis=0)
+                grad = np.take_along_axis(grad, idx[..., None], axis=0)
             pp["Gx"].value = grad[..., 0]
             pp["Gy"].value = grad[..., 1]
             pp["Gpsi"].value = grad[..., 2]
@@ -461,20 +509,36 @@ class SpaceshipPlanner:
         pp["p_ref"].value = float(p[0])
         pp["eta"].value = float(eta)
 
-    def _set_boundary_conditions(self, x0, u0_bounds, goal_state, goal_tols, t0, v_init_abs):
+    def _input_limits(self, full_authority: bool = False):
+        """(thrust, ddelta, delta) limits used by the planner: with margins, or (almost) the physical ones."""
+        if full_authority:
+            f = self.params.emergency_limit_frac
+            sp = self.sp
+            return (
+                (f * sp.thrust_limits[0], f * sp.thrust_limits[1]),
+                (f * sp.ddelta_limits[0], f * sp.ddelta_limits[1]),
+                (f * sp.delta_limits[0], f * sp.delta_limits[1]),
+            )
+        return self.thrust_lim, self.ddelta_lim, self.delta_lim
+
+    def _set_boundary_conditions(self, x0, u0_bounds, goal_state, goal_tols, t0, v_init_abs, full_authority=False):
+        """Set initial state, first-input bounds, input limits, duration bounds and terminal set."""
         pp = self.problem_parameters
         P = self.params
+        f_lim, dd_lim, d_lim = self._input_limits(full_authority)
         pp["init_state"].value = x0
         pp["u0_lb"].value = u0_bounds[0]
         pp["u0_ub"].value = u0_bounds[1]
+        pp["u_lb"].value = np.array([f_lim[0], dd_lim[0]])
+        pp["u_ub"].value = np.array([f_lim[1], dd_lim[1]])
         pp["p_lb"].value = P.p_min
         pp["p_ub"].value = max(P.t_max - t0, P.p_min + 0.1)
         vmax = max(self.vel_lim[1], v_init_abs + 0.05)
         pp["v_lb"].value = -vmax
         pp["v_ub"].value = vmax
-        # the margin on the nozzle angle must not make the measured initial state infeasible
-        pp["d_lb"].value = min(self.delta_lim[0], float(x0[6]) - 1e-3)
-        pp["d_ub"].value = max(self.delta_lim[1], float(x0[6]) + 1e-3)
+        # keep the measured nozzle angle feasible
+        pp["d_lb"].value = min(d_lim[0], float(x0[6]) - 1e-3)
+        pp["d_ub"].value = max(d_lim[1], float(x0[6]) + 1e-3)
         pp["goal_xy"].value = np.array([goal_state.x, goal_state.y])
         pp["goal_psi"].value = float(goal_state.psi)
         pp["goal_v"].value = np.array([goal_state.vx, goal_state.vy])
@@ -482,8 +546,22 @@ class SpaceshipPlanner:
         pp["r_pos"].value = P.term_pos_frac * pos_tol
         pp["r_vel"].value = P.term_vel_frac * vel_tol
         pp["r_psi"].value = P.term_dir_frac * dir_tol
+        self.viol_allow = None
 
-    # ================================================================================================ SCvx
+    def _set_violation_allowance(self, x0, t0: float):
+        """
+        Replans: the near-term prediction is accurate, so each pair's margin starts at (1 - replan_margin_relax) of its
+        value (or below the start state if it is already inside) and grows to the full margin over viol_relax_nodes.
+        """
+        P = self.params
+        self.viol_allow = None
+        if self.M_all == 0 or P.viol_relax_nodes <= 0:
+            return
+        g0, _, _ = self.obstacles.evaluate(np.asarray(x0, dtype=float)[:, None], 0.0, t0, np.zeros(1), self.circles)
+        allow0 = np.maximum(P.replan_margin_relax * self.pair_margin, -g0[:, 0])
+        decay = np.clip(1.0 - np.arange(self.K) / P.viol_relax_nodes, 0.0, 1.0)
+        self.viol_allow = allow0[:, None] * decay[None, :]
+
     def scvx(
         self,
         X: NDArray,
@@ -506,7 +584,7 @@ class SpaceshipPlanner:
         for it in range(1, max_iter + 1):
             self._populate(X, U, p, ev, eta)
             try:
-                self.problem.solve(solver=P.solver, verbose=P.verbose_solver, ignore_dpp=False)
+                self.problem.solve(solver=P.solver, verbose=P.verbose_solver, ignore_dpp=False, **dict(P.solver_opts))
             except cvx.SolverError:
                 eta /= P.alpha
                 if eta < P.min_tr_radius:
@@ -552,9 +630,10 @@ class SpaceshipPlanner:
         return self._make_plan(X, U, p, t0, ev, converged, it, _time.perf_counter() - start, label)
 
     def _make_plan(self, X, U, p, t0, ev, converged, iterations, solve_time, label) -> Plan:
+        """Densify the solution, check exact clearance and package it as a Plan."""
         P = self.params
         disc = self.integrator.calculate_discretization(X, U, p, dense=True, disturbance=self.disturbance)
-        xd = disc["x_dense"]  # (K-1, N_sub+1, 8): piecewise propagation from each node
+        xd = disc["x_dense"]  # (K-1, N_sub+1, 8)
         n_sub = xd.shape[1] - 1
         dense_x = np.concatenate([xd[:, :-1, :].reshape(-1, 8), X[:, -1][None]], axis=0)
         dense_tau = np.concatenate(
@@ -588,29 +667,30 @@ class SpaceshipPlanner:
             disturbance=self.disturbance,
         )
 
-    # ================================================================================================ API
     def compute_trajectory(
         self, init_state: SpaceshipState, goal_state: DynObstacleState, goal_tols=(0.5, 1.0, 0.5)
     ) -> tuple[DgSampledSequence[SpaceshipCommands], DgSampledSequence[SpaceshipState]]:
-        """Compute a trajectory from init_state to goal_state (skeleton interface)."""
+        """
+        Compute a trajectory from init_state to goal_state.
+        """
+        self.init_state = init_state
+        self.goal_state = goal_state
         plan = self.plan_initial(init_state, goal_state, goal_tols)
-        self.last_plan = plan
         return plan.to_sequences()
 
     def plan_initial(self, init_state: SpaceshipState, goal_state: DynObstacleState, goal_tols, t0: float = 0.0):
-        """Multi-start SCvx from the initial state; returns the best feasible plan (or the least bad)."""
-        self.init_state = init_state
-        self.goal_state = goal_state
+        """Multi-start SCvx (both turn directions, several guess durations); returns the cheapest feasible plan."""
+        P = self.params
         x0 = init_state.as_ndarray().astype(float)
         u0 = np.zeros(2)
+        start = _time.perf_counter()
         best: Optional[Plan] = None
-        candidates = []
-        for psi_goal in self._goal_heading_options(x0[2], goal_state.psi):
-            candidates.append(psi_goal)
-        runs = [(psi, 1.0) for psi in candidates]
-        extra = [(psi, sc) for sc in self.params.init_extra_time_scales for psi in candidates]
+        candidates = self._goal_heading_options(x0[2], goal_state.psi)
+        runs = [(psi, sc) for sc in P.init_time_scales for psi in candidates]
+        extra = [(psi, sc) for sc in P.init_extra_time_scales for psi in candidates]
         for k, (psi_goal, scale) in enumerate(runs + extra):
-            if k >= len(runs) and best is not None and best.feasible:
+            have_feasible = best is not None and best.feasible
+            if have_feasible and (k >= len(runs) or _time.perf_counter() - start > P.init_time_budget):
                 break
             g = _with_psi(goal_state, psi_goal)
             self._set_boundary_conditions(x0, (u0, u0), g, goal_tols, t0, np.max(np.abs(x0[3:5])))
@@ -633,9 +713,8 @@ class SpaceshipPlanner:
         disturbance: Optional[tuple] = None,
     ) -> Plan:
         """
-        :param rollout: optional (times, states, commands) closed-loop prediction of the tracker on the
-            nominal model from x0; it is dynamically consistent and is used as the first warm start.
-        :param disturbance: optional (d, duration): estimated disturbance assumed to persist for `duration`.
+        Replan from x0 at t0, warm-starting from the tracker rollout (times, states, commands), then the previous
+        plan, then fresh guesses. disturbance: optional (d, duration) assumed from t0.
         """
         self.disturbance = disturbance
         try:
@@ -644,57 +723,93 @@ class SpaceshipPlanner:
             self.disturbance = None
 
     def _replan(self, x0, t0, goal_state, goal_tols, prev, time_budget, rollout, urgent) -> Plan:
+        """Try warm starts in order within the iteration budget; return the first acceptable or the best plan."""
         P = self.params
-        budget = (P.urgent_time_budget if urgent else P.replan_time_budget) if time_budget is None else time_budget
+        it_budget = P.urgent_iter_budget if urgent else P.replan_iter_budget
+        wall = P.replan_wall_cap if time_budget is None else time_budget
         start = _time.perf_counter()
+        used = 0
+
+        def attempt(X, U, p, label) -> Optional[Plan]:
+            """One SCvx run limited by the remaining iteration budget and the wall-clock cap."""
+            nonlocal used
+            n_it = min(P.replan_max_iterations, it_budget - used)
+            remaining = wall - (_time.perf_counter() - start)
+            if n_it < 3 or remaining <= 0.0:
+                return None
+            plan = self.scvx(X, U, p, t0, n_it, remaining, label=label)
+            used += plan.iterations
+            plans.append(plan)
+            return plan
+
         x0 = np.asarray(x0, dtype=float)
         if prev is not None:
-            # keep heading continuous with the plan
+            # heading continuous with the plan
             x0 = x0.copy()
             x0[2] = prev.x_at(t0)[2] + wrap_angle(x0[2] - prev.x_at(t0)[2])
         psi_goal = x0[2] + wrap_angle(goal_state.psi - x0[2])
         if prev is not None:
             psi_goal = prev.X[2, -1] + wrap_angle(goal_state.psi - prev.X[2, -1])
         g = _with_psi(goal_state, psi_goal)
-        u_bounds = (np.array([self.thrust_lim[0], self.ddelta_lim[0]]), np.array([self.thrust_lim[1], self.ddelta_lim[1]]))
-        self._set_boundary_conditions(x0, u_bounds, g, goal_tols, t0, np.max(np.abs(x0[3:5])))
+        v_abs = np.max(np.abs(x0[3:5]))
 
-        plans = []
-        if rollout is not None and prev is not None and prev.t_end - t0 > 1.0:
+        def set_conditions(full_authority: bool):
+            """Boundary conditions with the planning (or full) input limits; the first input may jump."""
+            f_lim, dd_lim, _ = self._input_limits(full_authority)
+            u_bounds = (np.array([f_lim[0], dd_lim[0]]), np.array([f_lim[1], dd_lim[1]]))
+            self._set_boundary_conditions(x0, u_bounds, g, goal_tols, t0, v_abs, full_authority)
+            self._set_violation_allowance(x0, t0)
+
+        set_conditions(False)
+
+        def ok(plan: Optional[Plan]) -> bool:
+            """Acceptable plan (stop trying further starts)."""
+            return plan is not None and _acceptable(plan, P.safe_clearance, P.accept_violation)
+
+        plans: list[Plan] = []
+        # urgent: the rollout is the colliding prediction, skip it
+        if rollout is not None and prev is not None and prev.t_end - t0 > 1.0 and not urgent:
             X, U, p = self._rollout_start(rollout, x0, t0, g)
-            plans.append(self.scvx(X, U, p, t0, P.replan_max_iterations, budget, label="rollout"))
-            if plans[-1].feasible:
-                return plans[-1]
-        remaining = budget - (_time.perf_counter() - start)
-        if prev is not None and prev.t_end - t0 > 1.0 and remaining > 0.3:
+            if ok(attempt(X, U, p, "rollout")):
+                return self._select(plans)
+        if prev is not None and prev.t_end - t0 > 1.0:
             X, U, p = self._warm_start(prev, x0, t0)
-            plans.append(self.scvx(X, U, p, t0, P.replan_max_iterations, remaining, label="warm"))
-            if plans[-1].feasible:
-                return plans[-1]
-        remaining = budget - (_time.perf_counter() - start)
-        scales = P.urgent_time_scales if urgent else (1.0,)
+            if ok(attempt(X, U, p, "warm")):
+                return self._select(plans)
+        scales = P.urgent_time_scales if urgent else P.replan_time_scales
         for scale in scales:
-            remaining = budget - (_time.perf_counter() - start)
-            if remaining < 0.2:
-                break
             X, U, p = self.initial_guess(x0, g, t0, time_scale=scale)
-            plans.append(self.scvx(X, U, p, t0, P.replan_max_iterations, remaining, label=f"fresh-x{scale}"))
-            if plans[-1].feasible:
+            plan = attempt(X, U, p, f"fresh-x{scale}")
+            if plan is None or ok(plan):
                 break
+        if urgent and P.emergency_iter_budget > 0 and not ok(self._select(plans)):
+            # last resort: full actuator limits
+            it_budget = used + P.emergency_iter_budget
+            set_conditions(True)
+            for scale in P.emergency_scales:
+                X, U, p = self.initial_guess(x0, g, t0, time_scale=scale)
+                plan = attempt(X, U, p, f"emerg-fresh-x{scale}")
+                if plan is None or ok(plan):
+                    break
+            set_conditions(False)
+        return self._select(plans)
+
+    def _select(self, plans: list[Plan]) -> Optional[Plan]:
+        """Best plan by _better."""
         best = None
         for pl in plans:
-            if best is None or _better(pl, best):
+            if best is None or _better(pl, best, self.params.safe_clearance, self.params.accept_violation):
                 best = pl
         return best
 
     def _rollout_start(self, rollout, x0: NDArray, t0: float, goal_state):
+        """Reference from the tracker rollout, ending exactly at the goal."""
         ts, xs, us = rollout
         T = max(ts[-1] - t0, self.params.p_min + 0.5)
         tk = t0 + T * self.tau
         X = np.stack([np.interp(tk, ts, xs[:, i]) for i in range(8)])
         U = np.stack([np.interp(tk, ts, us[:, i]) for i in range(2)])
         X[:, 0] = x0
-        # the terminal set is a hard constraint: end the reference exactly at the goal
         X[0, -1], X[1, -1], X[2, -1] = goal_state.x, goal_state.y, goal_state.psi
         X[3, -1], X[4, -1], X[5, -1] = goal_state.vx, goal_state.vy, 0.0
         U[:, -1] = 0.0
@@ -703,11 +818,11 @@ class SpaceshipPlanner:
         return X, U, np.array([T])
 
     def _warm_start(self, prev: Plan, x0: NDArray, t0: float):
+        """Reference from the remaining previous plan, blending out the initial deviation."""
         T = max(prev.t_end - t0, self.params.p_min + 0.5)
         tk = t0 + T * self.tau
         X = np.stack([prev.x_at(t) for t in tk], axis=1)
         U = np.stack([prev.u_at(t) for t in tk], axis=1)
-        # blend the initial deviation out over the first part of the trajectory
         dev = x0 - X[:, 0]
         w = np.clip(1.0 - self.tau / 0.3, 0.0, 1.0)
         X = X + dev[:, None] * w[None]
@@ -715,20 +830,20 @@ class SpaceshipPlanner:
         U[:, -1] = 0.0
         return X, U, np.array([T])
 
-    # ================================================================================================ guess
     def _goal_heading_options(self, psi0: float, psi_goal: float) -> list[float]:
+        """Goal heading unwrapped for the short and the long turn."""
         base = psi0 + wrap_angle(psi_goal - psi0)
         other = base - 2 * np.pi * np.sign(base - psi0) if abs(base - psi0) > 1e-6 else base + 2 * np.pi
         return [base, other]
 
     def initial_guess(self, x0: Optional[NDArray] = None, goal_state=None, t0: float = 0.0, time_scale: float = 1.0):
         """
-        Initial guess for SCvx: collision-free geometric path (grid search around static obstacles,
-        through a pre-docking point on the dock axis), trapezoidal speed profile and smooth heading.
+        Define initial guess for SCvx: grid path (via a pre-dock point), trapezoidal speed and smooth heading.
+        Without x0/goal_state it returns zeros.
         """
         K = self.K
         if x0 is None or goal_state is None:
-            return np.zeros((self.n_x, K)), np.zeros((self.n_u, K)), np.ones(self.n_p)
+            return np.zeros((self.n_x, K)), np.zeros((self.n_u, K)), np.zeros(self.n_p)
         P = self.params
         goal_xy = np.array([goal_state.x, goal_state.y])
         path = self._guess_path(x0[:2], goal_xy, goal_state.psi)
@@ -769,6 +884,7 @@ class SpaceshipPlanner:
         return X, U, np.array([T])
 
     def _build_grid(self):
+        """Clearance grid and 8-connected graph over free cells for the guess path."""
         P = self.params
         if self.boundary_corners is not None:
             lo = self.boundary_corners.min(axis=0)
@@ -798,12 +914,10 @@ class SpaceshipPlanner:
         self._grid_pts = pts
         self._grid_clear = clear
         free = clear >= P.guess_clearance
-        # 8-connected graph over free cells
         nx_, ny_ = gx.shape
         idx = np.arange(nx_ * ny_).reshape(nx_, ny_)
         rows, cols, wts = [], [], []
         for dx, dy in [(1, 0), (0, 1), (1, 1), (1, -1)]:
-            # pairs (i, j) -> (i + dx, j + dy), dx >= 0
             ja = slice(max(0, -dy), ny_ - max(0, dy))
             jb = slice(max(0, dy), ny_ - max(0, -dy))
             a = idx[0 : nx_ - dx, ja]
@@ -819,11 +933,13 @@ class SpaceshipPlanner:
         self._grid_free = free
 
     def _nearest_free(self, xy: NDArray) -> int:
+        """Index of the nearest free grid cell."""
         d = np.linalg.norm(self._grid_pts - xy, axis=1)
         d[~self._grid_free] = np.inf
         return int(np.argmin(d))
 
     def _segment_free(self, a: NDArray, b: NDArray, clearance: float) -> bool:
+        """True if segment a-b keeps the given grid clearance."""
         n = max(2, int(np.linalg.norm(b - a) / (0.5 * self._grid_res)) + 1)
         pts = a[None] + np.linspace(0, 1, n)[:, None] * (b - a)[None]
         ij = np.floor((pts - self._grid_lo) / self._grid_res).astype(int)
@@ -833,6 +949,7 @@ class SpaceshipPlanner:
         return bool(np.all(self._grid_clear[flat] >= clearance))
 
     def _guess_path(self, start: NDArray, goal: NDArray, goal_psi: float) -> NDArray:
+        """Dijkstra path on the grid, shortened by string pulling."""
         P = self.params
         end = goal
         tail = []
@@ -856,7 +973,6 @@ class SpaceshipPlanner:
             chain.reverse()
             pts = [start] + [self._grid_pts[i] for i in chain] + [end]
         pts = np.array(pts)
-        # string pulling
         out = [pts[0]]
         i = 0
         clr = 0.8 * P.guess_clearance
@@ -870,15 +986,15 @@ class SpaceshipPlanner:
         return np.array(out)
 
 
-# ==================================================================================================== utils
 def _with_psi(goal_state: DynObstacleState, psi: float) -> DynObstacleState:
+    """Copy of goal_state with heading psi."""
     return DynObstacleState(
         x=goal_state.x, y=goal_state.y, psi=psi, vx=goal_state.vx, vy=goal_state.vy, dpsi=goal_state.dpsi
     )
 
 
 def _trapezoid_profile(t: NDArray, T: float, L: float) -> NDArray:
-    """Arc length s(t) of a symmetric trapezoidal velocity profile covering L in time T (accel phase T/4)."""
+    """Arc length of a trapezoidal speed profile covering L in T (accel phase T/4)."""
     ta = T / 4.0
     vmax = L / (T - ta)
     a = vmax / ta
@@ -890,12 +1006,32 @@ def _trapezoid_profile(t: NDArray, T: float, L: float) -> NDArray:
     return np.clip(s, 0.0, L)
 
 
-def _better(a: Plan, b: Plan) -> bool:
-    """Feasible beats infeasible; then lower cost; infeasible plans compared by violation."""
-    if a.feasible != b.feasible:
-        return a.feasible
-    if a.feasible:
-        return a.cost < b.cost
-    return (a.max_violation + a.max_defect - min(a.min_clearance, 0)) < (
-        b.max_violation + b.max_defect - min(b.min_clearance, 0)
-    )
+def _consistent(plan: Plan, max_defect: float = 2e-2) -> bool:
+    """Dynamically consistent and collision-free w.r.t. the true obstacles (margins may be violated)."""
+    return plan.max_defect < max_defect and plan.min_clearance > 0.0
+
+
+def _acceptable(plan: Plan, safe_clearance: float, accept_violation: float = 0.0) -> bool:
+    """
+    Feasible, or consistent (positive exact clearance) with a margin violation <= accept_violation or an exact clearance
+    >= safe_clearance. Acceptable plans are ranked by cost.
+    """
+    if plan.feasible:
+        return True
+    if not _consistent(plan):
+        return False
+    return plan.max_violation <= accept_violation or plan.min_clearance >= safe_clearance
+
+
+def _rank(plan: Plan, safe_clearance: float, accept_violation: float = 0.0) -> tuple:
+    """Acceptable plans by cost, then consistent ones by clearance, then the rest by violation (lower is better)."""
+    if _acceptable(plan, safe_clearance, accept_violation):
+        return (0, plan.cost)
+    if _consistent(plan):
+        return (1, -plan.min_clearance)
+    return (2, plan.max_violation + plan.max_defect - min(plan.min_clearance, 0.0))
+
+
+def _better(a: Plan, b: Plan, safe_clearance: float = np.inf, accept_violation: float = 0.0) -> bool:
+    """True if plan a is preferable to plan b (defaults: only margin-feasible plans are acceptable)."""
+    return _rank(a, safe_clearance, accept_violation) < _rank(b, safe_clearance, accept_violation)

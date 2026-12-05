@@ -9,6 +9,8 @@ from pdm4ar.exercises_def.ex13.disturbance import FuelSpaceshipModel
 
 
 class DiscretizationMethod:
+    """Base class for SCvx discretisation of SpaceshipDyn."""
+
     K: int  # number of discretization points
     N_sub: int  # number of substeps to approximate the ode
     range_t: tuple  # range of discretization points
@@ -25,6 +27,7 @@ class DiscretizationMethod:
     F: spy.Function
 
     def __init__(self, spaceship: SpaceshipDyn, K: int, N_sub: int):
+        """Store K nodes, N_sub integration points and the lambdified dynamics."""
         # number of discretization points
         self.K = K
 
@@ -104,6 +107,8 @@ class DiscretizationMethod:
 
 
 class ZeroOrderHold(DiscretizationMethod):
+    """ZOH discretisation via odeint."""
+
     A_bar: NDArray
     B_bar: NDArray
     F_bar: NDArray
@@ -118,7 +123,7 @@ class ZeroOrderHold(DiscretizationMethod):
     P0: NDArray
 
     def __init__(self, spaceship: SpaceshipDyn, K: int, N_sub: int):
-
+        """Allocate flattened matrices and integration state."""
         super().__init__(spaceship, K, N_sub)
 
         # x+ = A_bar(x*(k))x(k) + B_bar(x*(k))u(k) + F_bar(x*(k))p + r_bar(k)
@@ -144,7 +149,7 @@ class ZeroOrderHold(DiscretizationMethod):
         self.P0[self.A_bar_ind] = np.eye(self.n_x).reshape(-1)
 
     def calculate_discretization(self, X: NDArray, U: NDArray, p: NDArray) -> tuple[NDArray, NDArray, NDArray, NDArray]:
-
+        """Return flattened A, B, F, r for every interval."""
         for k in range(self.K - 1):
             self.P0[self.x_ind] = X[:, k]
             P = np.array(odeint(self._ode_dPdt, self.P0, self.range_t, args=(U[:, k], p))[-1, :])
@@ -158,7 +163,7 @@ class ZeroOrderHold(DiscretizationMethod):
         return self.A_bar, self.B_bar, self.F_bar, self.r_bar
 
     def _ode_dPdt(self, P: NDArray, t: float, u: NDArray, p: NDArray) -> NDArray:
-
+        """Augmented state/sensitivity ODE for one interval."""
         x = P[self.x_ind]
 
         # using \Phi_A(\tau_{k+1},\xi) = \Phi_A(\tau_{k+1},\tau_k)\Phi_A(\xi,\tau_k)^{-1}
@@ -181,7 +186,7 @@ class ZeroOrderHold(DiscretizationMethod):
         return dPdt
 
     def integrate_nonlinear_piecewise(self, X_l: NDArray, U: NDArray, p: NDArray) -> NDArray:
-
+        """Propagate each node of X_l over its interval."""
         X_nl = np.zeros_like(X_l)
         X_nl[:, 0] = X_l[:, 0]
 
@@ -191,7 +196,7 @@ class ZeroOrderHold(DiscretizationMethod):
         return X_nl
 
     def integrate_nonlinear_full(self, x0: NDArray, U: NDArray, p: NDArray) -> NDArray:
-
+        """Propagate x0 over all intervals."""
         X_nl = np.zeros([x0.size, self.K])
         X_nl[:, 0] = x0
 
@@ -201,7 +206,7 @@ class ZeroOrderHold(DiscretizationMethod):
         return X_nl
 
     def integrate_nonlinear_full_dense(self, x0: NDArray, U: NDArray, p: NDArray) -> NDArray:
-
+        """Propagate x0 and return all intermediate states."""
         X_nl = np.zeros([x0.size, U.shape[1]])
         X_nl_dense = np.zeros([x0.size, U.shape[1] + (U.shape[1] - 1) * (self.N_sub - 2)])
         X_nl[:, 0] = x0
@@ -215,11 +220,13 @@ class ZeroOrderHold(DiscretizationMethod):
         return X_nl_dense
 
     def _dxdt(self, x: NDArray, t: float, u: NDArray, p: NDArray) -> NDArray:
+        """Dynamics with constant input."""
         return np.squeeze(self.f(x, u, p))
 
 
-
 class FirstOrderHold(DiscretizationMethod):
+    """FOH discretisation via odeint."""
+
     A_bar: NDArray
     B_plus_bar: NDArray
     B_minus_bar: NDArray
@@ -236,7 +243,7 @@ class FirstOrderHold(DiscretizationMethod):
     P0: NDArray
 
     def __init__(self, spaceship: SpaceshipDyn, K: int, N_sub: int):
-
+        """Allocate flattened matrices and integration state."""
         super().__init__(spaceship, K, N_sub)
 
         # x+ = A_bar(x*(k))x(k) + B_plus_bar(x*(k))u(k+1) + B_minus_bar(x*(k))u(k) + F_bar(x*(k))p + r_bar(k)
@@ -267,7 +274,7 @@ class FirstOrderHold(DiscretizationMethod):
     def calculate_discretization(
         self, X: NDArray, U: NDArray, p: NDArray
     ) -> tuple[NDArray, NDArray, NDArray, NDArray, NDArray]:
-
+        """Return flattened A, B+, B-, F, r for every interval."""
         for k in range(self.K - 1):
             self.P0[self.x_ind] = X[:, k]
             P = np.array(odeint(self._ode_dPdt, self.P0, self.range_t, args=(U[:, k], U[:, k + 1], p))[-1, :])
@@ -284,7 +291,7 @@ class FirstOrderHold(DiscretizationMethod):
         return self.A_bar, self.B_plus_bar, self.B_minus_bar, self.F_bar, self.r_bar
 
     def _ode_dPdt(self, P: NDArray, t: float, u_t0: NDArray, u_t1: NDArray, p: NDArray) -> NDArray:
-
+        """Augmented state/sensitivity ODE for one interval."""
         beta = (self.K - 1) * t
         alpha = 1 - beta
         x = P[self.x_ind]
@@ -313,7 +320,7 @@ class FirstOrderHold(DiscretizationMethod):
         return dPdt
 
     def integrate_nonlinear_piecewise(self, X_l: NDArray, U: NDArray, p: NDArray) -> NDArray:
-
+        """Propagate each node of X_l over its interval."""
         X_nl = np.zeros_like(X_l)
         X_nl[:, 0] = X_l[:, 0]
 
@@ -323,7 +330,7 @@ class FirstOrderHold(DiscretizationMethod):
         return X_nl
 
     def integrate_nonlinear_full(self, x0: NDArray, U: NDArray, p: NDArray) -> NDArray:
-
+        """Propagate x0 over all intervals."""
         X_nl = np.zeros([x0.size, U.shape[1]])
         X_nl[:, 0] = x0
 
@@ -333,7 +340,7 @@ class FirstOrderHold(DiscretizationMethod):
         return X_nl
 
     def integrate_nonlinear_full_dense(self, x0: NDArray, U: NDArray, p: NDArray) -> NDArray:
-
+        """Propagate x0 and return all intermediate states."""
         X_nl = np.zeros([x0.size, U.shape[1]])
         X_nl_dense = np.zeros([x0.size, U.shape[1] + (U.shape[1] - 1) * (self.N_sub - 2)])
         X_nl[:, 0] = x0
@@ -347,22 +354,15 @@ class FirstOrderHold(DiscretizationMethod):
         return X_nl_dense
 
     def _dxdt(self, x: NDArray, t: float, u_t0: NDArray, u_t1: NDArray, p: NDArray) -> NDArray:
+        """Dynamics with linearly interpolated input."""
         u = u_t0 + (self.K - 1) * t * (u_t1 - u_t0)
         return np.squeeze(self.f(x, u, p))
 
 
 class BatchFirstOrderHold:
     """
-    Vectorized first-order-hold discretization.
-
-    Same linear model as :class:`FirstOrderHold`
-
-        x[k+1] = A_k x[k] + B-_k u[k] + B+_k u[k+1] + F_k p + r_k
-
-    but all K-1 intervals are integrated simultaneously with a fixed-step RK4 scheme on the
-    variational (sensitivity) equations, which avoids per-interval ``odeint`` calls and matrix
-    inversions. The Jacobians are hand-coded from the same equations as ``SpaceshipDyn`` (unit tests
-    check them against the SymPy version). Matrices are returned as stacked arrays (K-1, n, m).
+    Vectorised FOH discretisation x[k+1] = A x[k] + B- u[k] + B+ u[k+1] + F p + r, same model as FirstOrderHold.
+    All intervals are integrated at once with fixed-step RK4 on the sensitivity equations (hand-coded Jacobians).
     """
 
     n_x = 8
@@ -370,15 +370,15 @@ class BatchFirstOrderHold:
     n_p = 1
 
     def __init__(self, l_r: float, Iz: float, C_T: float, K: int, N_sub: int = 5):
+        """Store model constants, K nodes and N_sub RK4 steps per interval."""
         self.l_r = float(l_r)
         self.Iz = float(Iz)
         self.C_T = float(C_T)
         self.K = K
-        self.N_sub = N_sub  # RK4 steps per interval
+        self.N_sub = N_sub
 
-    # ---------------------------------------------------------------- dynamics (physical time)
     def f_phys(self, x: NDArray, u: NDArray) -> NDArray:
-        """x (N, 8), u (N, 2) -> dx/dt (N, 8)."""
+        """Physical-time dynamics: x (N, 8), u (N, 2) -> dx/dt (N, 8)."""
         psi, vx, vy, w, d, m = x[:, 2], x[:, 3], x[:, 4], x[:, 5], x[:, 6], x[:, 7]
         F, ud = u[:, 0], u[:, 1]
         c, s = np.cos(psi), np.sin(psi)
@@ -395,7 +395,7 @@ class BatchFirstOrderHold:
         return out
 
     def jacobians_phys(self, x: NDArray, u: NDArray) -> tuple[NDArray, NDArray, NDArray]:
-        """Returns f (N,8), A (N,8,8), B (N,8,2) in physical time."""
+        """Physical-time f (N, 8), A (N, 8, 8), B (N, 8, 2)."""
         N = x.shape[0]
         psi, vx, vy, w, d, m = x[:, 2], x[:, 3], x[:, 4], x[:, 5], x[:, 6], x[:, 7]
         F = u[:, 0]
@@ -427,12 +427,11 @@ class BatchFirstOrderHold:
         B[:, 7, 0] = -self.C_T * np.sign(F)
         return f, A, B
 
-    # ---------------------------------------------------------------- discretization
     def _deriv(self, x, Phi, Sm, Sp, Sf, u0, u1, beta, tf, dist=None):
+        """Normalised-time derivatives of the state and its sensitivities; dist = (d, active mask) or None."""
         u = u0 + beta * (u1 - u0)
         f, A, B = self.jacobians_phys(x, u)
         if dist is not None:
-            # additive world-frame acceleration (ax, ay) and angular acceleration, active on masked intervals
             d, active = dist
             c, s = np.cos(x[:, 2]), np.sin(x[:, 2])
             ax, ay, al = d[0] * active, d[1] * active, d[2] * active
@@ -453,12 +452,9 @@ class BatchFirstOrderHold:
 
     def calculate_discretization(self, X: NDArray, U: NDArray, p: NDArray, dense: bool = False, disturbance=None):
         """
-        :param X: (8, K) reference states, U: (2, K) reference inputs, p: (1,) final time
-        :return: dict with A (K-1,8,8), Bm, Bp (K-1,8,2), F (K-1,8), r (K-1,8),
-                 x_next (K-1,8) nonlinear propagation of each node over its interval and, if dense,
-                 x_dense (K-1, N_sub+1, 8) intermediate nonlinear states.
-        :param disturbance: optional (d (3,), duration [s]): constant world-frame acceleration and angular
-                 acceleration acting from the start of the trajectory for `duration` seconds.
+        Linearise around X (8, K), U (2, K), p (1,). Returns dict A, Bm, Bp, F, r (stacked over K-1 intervals),
+        x_next (nonlinear propagation of each node) and, if dense, x_dense (K-1, N_sub+1, 8).
+        disturbance: optional (d [ax, ay, alpha], duration [s]) acting from the trajectory start.
         """
         K = X.shape[1]
         n = K - 1
@@ -470,8 +466,8 @@ class BatchFirstOrderHold:
         Sm = np.zeros((n, 8, 2))
         Sp = np.zeros((n, 8, 2))
         Sf = np.zeros((n, 8))
-        h = 1.0 / (K - 1) / self.N_sub  # step in normalized time
-        hb = 1.0 / self.N_sub  # step in interpolation coordinate beta
+        h = 1.0 / (K - 1) / self.N_sub  # normalised-time step
+        hb = 1.0 / self.N_sub  # step in FOH interpolation coordinate
         xs = [x.copy()] if dense else None
         dist = None
         if disturbance is not None and disturbance[1] > 0 and np.any(disturbance[0]):
@@ -487,8 +483,7 @@ class BatchFirstOrderHold:
             y4 = [v + h * d for v, d in zip((x, Phi, Sm, Sp, Sf), k3)]
             k4 = self._deriv(*y4, u0, u1, b0 + hb, tf, dist)
             x, Phi, Sm, Sp, Sf = [
-                v + h / 6.0 * (a + 2 * b + 2 * c + d)
-                for v, a, b, c, d in zip((x, Phi, Sm, Sp, Sf), k1, k2, k3, k4)
+                v + h / 6.0 * (a + 2 * b + 2 * c + d) for v, a, b, c, d in zip((x, Phi, Sm, Sp, Sf), k1, k2, k3, k4)
             ]
             if dense:
                 xs.append(x.copy())
@@ -505,7 +500,7 @@ class BatchFirstOrderHold:
         return out
 
     def simulate_zoh(self, x0: NDArray, u_of_t, t_grid: NDArray, n_rk: int = 4) -> NDArray:
-        """Integrate the nominal model with piecewise-constant inputs on t_grid (like the simulator)."""
+        """RK4 integration of the nominal model with ZOH inputs u_of_t on t_grid (as the simulator)."""
         xs = np.zeros((len(t_grid), 8))
         xs[0] = x0
         x = np.asarray(x0, dtype=float)[None].copy()
