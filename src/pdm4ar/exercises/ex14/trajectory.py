@@ -131,19 +131,33 @@ def rollout(start, targets: np.ndarray, kin: Kin, n_steps: int | None = None, su
     After the last target the robot holds still.
     """
     N = len(targets) - 1 if n_steps is None else n_steps
-    poses = np.empty((N * substeps + 1, 3))
     cmds = np.zeros((N, 2))
-    x, y, psi = start
-    poses[0] = (x, y, psi)
-    dt = DT_CMD / substeps
-    for n in range(N):
-        if n + 1 < len(targets):
-            wl, wr = track_command((x, y, psi), targets[n + 1], kin)
-        else:
-            wl = wr = 0.0
+    step_poses = np.empty((N + 1, 3))
+    x, y, psi = (float(v) for v in start)
+    step_poses[0] = (x, y, psi)
+    n_track = min(N, len(targets) - 1)
+    for n in range(n_track):
+        wl, wr = track_command((x, y, psi), targets[n + 1], kin)
         cmds[n] = (wl, wr)
         v, w = kin.unicycle(wl, wr)
-        for k in range(substeps):
-            x, y, psi = arc_step(x, y, psi, v, w, dt)
-            poses[n * substeps + k + 1] = (x, y, psi)
+        x, y, psi = arc_step(x, y, psi, v, w, DT_CMD)
+        step_poses[n + 1] = (x, y, psi)
+    step_poses[n_track + 1 :] = (x, y, psi)
+    # sub-step poses (vectorised exact arcs from each step start)
+    r, L = kin.wheelradius, kin.wheelbase
+    v = r * (cmds[:, 0] + cmds[:, 1]) / 2
+    w = r * (cmds[:, 1] - cmds[:, 0]) / L
+    tau = (np.arange(1, substeps + 1) * (DT_CMD / substeps))[None, :]
+    x0, y0, p0 = (step_poses[:-1, i][:, None] for i in range(3))
+    vv, ww = v[:, None], w[:, None]
+    small = np.abs(ww) < 1e-9
+    wsafe = np.where(small, 1.0, ww)
+    p1 = p0 + ww * tau
+    xs = np.where(small, x0 + vv * tau * np.cos(p0), x0 + vv / wsafe * (np.sin(p1) - np.sin(p0)))
+    ys = np.where(small, y0 + vv * tau * np.sin(p0), y0 - vv / wsafe * (np.cos(p1) - np.cos(p0)))
+    poses = np.empty((N * substeps + 1, 3))
+    poses[0] = step_poses[0]
+    poses[1:, 0] = xs.ravel()
+    poses[1:, 1] = ys.ravel()
+    poses[1:, 2] = p1.ravel()
     return poses, cmds

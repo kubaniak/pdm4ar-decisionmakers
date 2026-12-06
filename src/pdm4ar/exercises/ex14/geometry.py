@@ -172,7 +172,7 @@ class Roadmap:
         goal_centres: np.ndarray,
         goal_key_idx: Sequence[int],
         goal_avoid_radius: float,
-        detour_tolerance: float = 3.0,
+        detour_tolerance: float = 1e6,
     ):
         self.fs = fs
         keys = np.asarray(keys, float).reshape(-1, 2)
@@ -331,6 +331,55 @@ class Roadmap:
             lg = Leg(pts, length, turn, d0, d1)
             self._legs[key] = lg
         return lg
+
+    def query(self, p, q, strict: bool = True) -> np.ndarray | None:
+        """Shortest polyline between two arbitrary points (None if disconnected)."""
+        fs = self.fs
+        p = np.asarray(p, float)
+        q = np.asarray(q, float)
+        ps, qs = fs.snap(p), fs.snap(q)
+        n = len(self.nodes)
+        D = self.D_strict if strict else self.D_loose
+        P = self.P_strict if strict else self.P_loose
+
+        def vis(a):
+            if n == 0:
+                return np.zeros(0)
+            ok = fs.segments_free(np.repeat(a[None], n, 0), self.nodes)
+            d = np.linalg.norm(self.nodes - a, axis=1)
+            if strict and len(self.goal_centres):
+                cr = seg_point_dist(a[None, None, :], self.nodes[:, None, :], self.goal_centres[None, :, :])
+                ok &= ~(cr < self.goal_avoid_radius).any(axis=1)
+            return np.where(ok, d, INF)
+
+        direct = INF
+        if fs.segments_free(ps[None], qs[None])[0]:
+            ok = True
+            if strict and len(self.goal_centres):
+                ok = not (seg_point_dist(ps, qs, self.goal_centres) < self.goal_avoid_radius).any()
+            if ok:
+                direct = float(np.linalg.norm(qs - ps))
+        best = direct
+        chain = None
+        if n:
+            vp, vq = vis(ps), vis(qs)
+            tot = vp[:, None] + D + vq[None, :]
+            u, v = np.unravel_index(np.argmin(tot), tot.shape)
+            if tot[u, v] < best - 1e-9:
+                best = tot[u, v]
+                chain = [v]
+                while chain[-1] != u:
+                    chain.append(P[u, chain[-1]])
+                chain = chain[::-1]
+        if not np.isfinite(best):
+            return None
+        pts = [p, ps]
+        if chain is not None:
+            pts.extend(self.nodes[chain])
+        pts.extend([qs, q])
+        pts = np.asarray(pts)
+        keep = np.r_[True, np.linalg.norm(np.diff(pts, axis=0), axis=1) > 1e-9]
+        return simplify_collinear(pts[keep])
 
     def crossed_goals(self, pts: np.ndarray, exclude: Sequence[int] = ()) -> list[int]:
         """Goal indices whose avoidance disc is crossed by the polyline."""

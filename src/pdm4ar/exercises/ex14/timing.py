@@ -27,8 +27,17 @@ def blocked_matrix(Q: np.ndarray, others: list[np.ndarray], d_safe: float, n2: i
         if not inside.any():
             continue
         idx = np.nonzero(inside)[0]
-        d2 = ((q[:, None, :] - P[None, idx, :]) ** 2).sum(-1)
-        B[:, idx] |= d2 < d_safe * d_safe
+        px, py = P[idx, 0], P[idx, 1]
+        # rows of Q that can be close to any of these positions at all
+        plo = np.array([px.min(), py.min()]) - d_safe
+        phi = np.array([px.max(), py.max()]) + d_safe
+        rows = np.nonzero(np.all((q >= plo) & (q <= phi), axis=1))[0]
+        if len(rows) == 0:
+            continue
+        dx = q[rows, 0][:, None] - px[None, :]
+        dy = q[rows, 1][:, None] - py[None, :]
+        hit = dx * dx + dy * dy < d_safe * d_safe
+        B[np.ix_(rows, idx)] |= hit
     return B
 
 

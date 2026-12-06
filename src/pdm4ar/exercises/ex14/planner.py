@@ -137,6 +137,18 @@ def scenario_geometry(dg_scenario) -> tuple[Polygon, list[Polygon]]:
     return boundary, obstacles
 
 
+def contains_convex(poly: Polygon, pts: np.ndarray) -> np.ndarray:
+    """Vectorised strict point-in-polygon for convex polygons (falls back to shapely otherwise)."""
+    if abs(poly.convex_hull.area - poly.area) > 1e-9 * max(1.0, poly.area) or poly.interiors:
+        return shapely.contains_xy(poly, pts[:, 0], pts[:, 1])
+    c = np.asarray(shapely.geometry.polygon.orient(poly, 1.0).exterior.coords)
+    a, b = c[:-1], c[1:]
+    e = b - a
+    rel = pts[:, None, :] - a[None, :, :]
+    cross = e[None, :, 0] * rel[..., 1] - e[None, :, 1] * rel[..., 0]
+    return np.all(cross > 0, axis=1)
+
+
 # ---------------------------------------------------------------------------------------------- results
 @dataclass
 class Outcome:
@@ -275,16 +287,107 @@ class CentralPlanner:
         return sample_nominal(times, poses, DT_S)
 
     # -------------------------------------------------------------------- coordination
-    def coordinate(self, Qs: list[np.ndarray], order: Sequence[int]):
-        """Schedule robots in priority order. Returns executed half-step trajectories or None."""
+    def coordinate(self, polys: list[np.ndarray], order: Sequence[int]):
+        """Schedule robots in priority order. Robots whose final pose blocks a later robot get a parking leg.
+
+        Returns (executed half-step trajectories, final polylines) or (None, None).
+        """
         d_safe = 2 * self.w.kin.radius + self.p.robot_margin
-        execd: dict[int, np.ndarray] = {}
-        for r in order:
-            seq = schedule(Qs[r], [execd[o] for o in execd], d_safe)
-            if seq is None:
-                return None, r
-            execd[r] = Qs[r][seq]
-        return [execd[r] for r in range(self.R)], None
+        polys = list(polys)
+        Qs = [self._nominal_cached(r, polys[r]) for r in range(self.R)]
+        parked: set[int] = set()
+        for _ in range(self.R + 1):
+            execd: dict[int, np.ndarray] = {}
+            failed = None
+            for r in order:
+                seq = schedule(Qs[r], list(execd.values()), d_safe)
+                if seq is None:
+                    failed = r
+                    break
+                execd[r] = Qs[r][seq]
+            if failed is None:
+                return [execd[r] for r in range(self.R)], polys
+            qk = Qs[failed][:, :2]
+            blockers = [
+                r
+                for r in execd
+                if r not in parked and np.min(np.linalg.norm(qk - polys[r][-1], axis=1)) < d_safe + 0.05
+            ]
+            if not blockers:
+                return None, None
+            for b in blockers:
+                new = self.park(b, polys, d_safe)
+                if new is None:
+                    return None, None
+                polys[b] = new
+                Qs[b] = self._nominal_cached(b, new)
+                parked.add(b)
+        return None, None
+
+    def _nominal_cached(self, r, poly):
+        key = (r, poly.tobytes())
+        cache = self.__dict__.setdefault("_nom_cache", {})
+        if key not in cache:
+            cache[key] = self.nominal(r, poly)
+        return cache[key]
+
+    def parking_candidates(self) -> np.ndarray:
+        if getattr(self, "_park_cands", None) is None:
+            free = self.fs.free.buffer(-0.05)
+            minx, miny, maxx, maxy = free.bounds if not free.is_empty else (0, 0, 0, 0)
+            xs = np.arange(minx, maxx, 0.35)
+            ys = np.arange(miny, maxy, 0.35)
+            X, Y = np.meshgrid(xs, ys)
+            pts = np.c_[X.ravel(), Y.ravel()]
+            ok = shapely.contains_xy(free, pts[:, 0], pts[:, 1]) if len(pts) else np.zeros(0, bool)
+            # keep away from goals (an empty robot would pick them up)
+            for g in self.w.goals:
+                ok &= np.linalg.norm(pts - g.centre, axis=1) > g.radius + 0.3
+            self._park_cands = pts[ok]
+        return self._park_cands
+
+    def park(self, b: int, polys: list[np.ndarray], d_safe: float):
+        """Append a parking leg to robot b: to the closest spot clear of every other robot's path."""
+        key = (b, tuple(pl.tobytes() for pl in polys))
+        cache = self.__dict__.setdefault("_park_cache", {})
+        if key not in cache:
+            cache[key] = self._park(b, polys, d_safe)
+        return cache[key]
+
+    def _park(self, b: int, polys: list[np.ndarray], d_safe: float):
+        from pdm4ar.exercises.ex14.geometry import seg_point_dist
+
+        cands = self.parking_candidates()
+        if len(cands) == 0:
+            return None
+        f = polys[b][-1]
+        dmin = np.full(len(cands), np.inf)
+        for s in range(self.R):
+            if s == b:
+                continue
+            pl = polys[s]
+            if len(pl) == 1:
+                d = np.linalg.norm(cands - pl[0], axis=1)
+            else:
+                d = seg_point_dist(pl[:-1][None], pl[1:][None], cands[:, None, :]).min(axis=1)
+            dmin = np.minimum(dmin, d)
+        need = d_safe + 0.25
+        ok = dmin >= need
+        if not ok.any():
+            ok = dmin >= dmin.max() - 1e-9
+        idx = np.nonzero(ok)[0]
+        eu = np.linalg.norm(cands[idx] - f, axis=1)
+        best, best_len = None, np.inf
+        for i in idx[np.argsort(eu)[:10]]:
+            path = self.rm.query(f, cands[i], strict=True)
+            if path is None:
+                continue
+            ln = float(np.linalg.norm(np.diff(path, axis=0), axis=1).sum())
+            if ln < best_len:
+                best, best_len = path, ln
+        if best is None:
+            return None
+        return np.vstack([polys[b], best[1:]])
 
     # -------------------------------------------------------------------- verification
     def verify(self, refs: list[np.ndarray]):
@@ -306,9 +409,16 @@ class CentralPlanner:
         n = len(polys[0]) - 1
         xy = [pz[1:, :2] for pz in polys]  # state after each sim step
         # inside flags
-        g_in = [[shapely.contains_xy(g.polygon, xy[r][:, 0], xy[r][:, 1]) for g in w.goals] for r in range(R)]
+        def inside(poly, centre, radius, pts):
+            res = np.zeros(len(pts), bool)
+            near = np.nonzero(np.sum((pts - centre) ** 2, axis=1) < (radius + 1e-6) ** 2)[0]
+            if len(near):
+                res[near] = contains_convex(poly, pts[near])
+            return res
+
+        g_in = [[inside(g.polygon, g.centre, g.radius, xy[r]) for g in w.goals] for r in range(R)]
         c_in = [
-            np.any([shapely.contains_xy(c.polygon, xy[r][:, 0], xy[r][:, 1]) for c in w.cps], axis=0)
+            np.any([inside(c.polygon, c.centre, c.radius, xy[r]) for c in w.cps], axis=0)
             if w.cps
             else np.zeros(n, bool)
             for r in range(R)
@@ -397,30 +507,31 @@ class CentralPlanner:
         prob = self.make_problem()
         cands = solve(prob, time_budget=p.route_budget, seed=p.seed, keep=p.n_candidates)
         self.log.append(f"routing: {len(cands)} candidates, best predicted {cands[0][1]:.1f} t={self.elapsed():.2f}")
-        best_plan: Plan | None = None
         rng = random.Random(p.seed)
+        self.best_plan: Plan | None = None
+        pool = []
         for ci, (routes, pred) in enumerate(cands):
-            if self.elapsed() > p.total_budget * 0.8 and best_plan is not None:
-                break
             _, sel = prob.evaluate(routes)
             if sel is None:
                 continue
-            Qs = []
-            for r in range(self.R):
-                poly = self.robot_polyline(r, routes[r], sel[r])
-                Qs.append(self.nominal(r, poly))
-            for order in self.orders(routes, Qs, rng):
-                if self.elapsed() > p.total_budget and best_plan is not None:
+            polys = [self.robot_polyline(r, routes[r], sel[r]) for r in range(self.R)]
+            lens = [len(self._nominal_cached(r, polys[r])) for r in range(self.R)]
+            pool.append({"ci": ci, "routes": routes, "pred": pred, "polys": polys,
+                         "orders": self.orders(routes, lens, rng), "best": -np.inf, "done": False})
+        # phase 1: a few heuristic priority orders for every candidate
+        for c in pool:
+            for _ in range(min(3, math.factorial(self.R))):
+                if self.elapsed() > p.total_budget and self.best_plan is not None:
                     break
-                refs, failed = self.coordinate(Qs, order)
-                if refs is None:
-                    continue
-                targets, polys, cmds, out = self.verify(refs)
-                if best_plan is None or (out.valid, out.score) > (
-                    best_plan.outcome.valid,
-                    best_plan.outcome.score,
-                ):
-                    best_plan = Plan(targets, routes, out, {"order": list(order), "cand": ci, "pred": pred})
+                self._try_next_order(c)
+        # phase 2: more orders for the most promising candidates
+        while self.elapsed() < p.total_budget:
+            live = [c for c in pool if not c["done"]]
+            if not live:
+                break
+            c = max(live, key=lambda c: (c["best"], c["pred"]))
+            self._try_next_order(c)
+        best_plan = self.best_plan
         if best_plan is None:
             # no coordinated plan: every robot follows its own route, later robots wait for earlier ones
             routes, _ = cands[0]
@@ -433,9 +544,23 @@ class CentralPlanner:
         )
         return best_plan
 
-    def orders(self, routes, Qs, rng):
+    def _try_next_order(self, c):
+        order = next(c["orders"], None)
+        if order is None:
+            c["done"] = True
+            return
+        refs, _ = self.coordinate(c["polys"], order)
+        if refs is None:
+            return
+        targets, _, _, out = self.verify(refs)
+        sc = out.score if out.valid else out.score - 1e4
+        c["best"] = max(c["best"], sc)
+        bp = self.best_plan
+        if bp is None or (out.valid, out.score) > (bp.outcome.valid, bp.outcome.score):
+            self.best_plan = Plan(targets, c["routes"], out, {"order": list(order), "cand": c["ci"], "pred": c["pred"]})
+
+    def orders(self, routes, lens, rng):
         R = self.R
-        lens = [len(Q) for Q in Qs]
         seen = set()
         base = [
             sorted(range(R), key=lambda r: (len(routes[r]) > 0, -lens[r])),  # idle first, then longest
