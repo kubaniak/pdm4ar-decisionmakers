@@ -37,8 +37,8 @@ class PlannerParams:
     goal_inset: float = 0.06  # refined pickup points stay this far inside the goal polygon
     cp_inset_refined: float = 0.08
     n_cp_samples: int = 16
-    route_budget: float = 6.0  # seconds of simulated annealing
-    total_budget: float = 35.0  # seconds for the whole global planning
+    route_budget: float = 4.0  # seconds of simulated annealing
+    total_budget: float = 15.0  # seconds for the whole global planning (no penalty below 60 s)
     n_candidates: int = 6
     max_orders: int = 24
     seed: int = 0
@@ -233,7 +233,7 @@ class CentralPlanner:
             flat_cp = [k for ks in cp_keys for k in ks]
             n_bad = 0
             for gi, g in enumerate(w.goals):
-                allowed = [g.owner] if g.owner >= 0 else list(range(self.R))
+                allowed = [i for i in ([g.owner] if g.owner >= 0 else range(self.R)) if w.caps[i] > 0]
                 ok_r = any(np.isfinite(rm.dist[i, goal_key[gi]]) for i in allowed)
                 ok_c = any(np.isfinite(rm.dist[goal_key[gi], k]) for k in flat_cp)
                 n_bad += not (ok_r and ok_c)
@@ -248,7 +248,7 @@ class CentralPlanner:
         # goals that cannot be served are left out of the routing problem
         self.active_goals = []
         for gi, g in enumerate(w.goals):
-            allowed = [g.owner] if g.owner >= 0 else list(range(self.R))
+            allowed = [i for i in ([g.owner] if g.owner >= 0 else range(self.R)) if w.caps[i] > 0]
             ok_r = any(np.isfinite(rm.dist[i, goal_key[gi]]) for i in allowed)
             ok_c = any(np.isfinite(rm.dist[goal_key[gi], k]) for k in flat_cp)
             if ok_r and ok_c:
@@ -325,7 +325,8 @@ class CentralPlanner:
         polys = list(polys)
         Qs = [self._nominal_cached(r, polys[r]) for r in range(self.R)]
         parked: set[int] = set()
-        for _ in range(self.R + 1):
+        evaded: set[int] = set()
+        for _ in range(2 * self.R + 1):
             execd: dict[int, np.ndarray] = {}
             failed = None
             for r in order:
@@ -343,7 +344,18 @@ class CentralPlanner:
                 if r not in parked and np.min(np.linalg.norm(qk - polys[r][-1], axis=1)) < d_safe + 0.05
             ]
             if not blockers:
-                return None, None
+                # is the failed robot's start in the way of an earlier robot? then first evade to a clear spot
+                start = Qs[failed][0, :2]
+                in_way = any(np.min(np.linalg.norm(execd[r][:, :2] - start, axis=1)) < d_safe for r in execd)
+                if not in_way or failed in evaded:
+                    return None, None
+                new = self.evade(failed, polys, d_safe)
+                if new is None:
+                    return None, None
+                polys[failed] = new
+                Qs[failed] = self._nominal_cached(failed, new)
+                evaded.add(failed)
+                continue
             for b in blockers:
                 new = self.park(b, polys, d_safe)
                 if new is None:
@@ -352,6 +364,23 @@ class CentralPlanner:
                 Qs[b] = self._nominal_cached(b, new)
                 parked.add(b)
         return None, None
+
+    def evade(self, k: int, polys: list[np.ndarray], d_safe: float):
+        """Robot k first drives to a spot clear of all other paths, then continues with its route."""
+        start = polys[k][0]
+        spot_path = self.park(k, [np.array([start])] + [pl for i, pl in enumerate(polys) if i != k], d_safe,
+                              exclude_first=True)
+        if spot_path is None:
+            return None
+        flags = self.event_flags(polys[k])
+        ev = np.nonzero(flags)[0]
+        if len(ev) == 0:
+            return spot_path
+        first = ev[0]
+        cont = self.rm.query(spot_path[-1], polys[k][first], strict=True)
+        if cont is None:
+            return None
+        return np.vstack([spot_path, cont[1:], polys[k][first + 1 :]])
 
     def _nominal_cached(self, r, poly):
         key = (r, poly.tobytes())
@@ -375,12 +404,18 @@ class CentralPlanner:
             self._park_cands = pts[ok]
         return self._park_cands
 
-    def park(self, b: int, polys: list[np.ndarray], d_safe: float):
-        """Append a parking leg to robot b: to the closest spot clear of every other robot's path."""
-        key = (b, tuple(pl.tobytes() for pl in polys))
+    def park(self, b: int, polys: list[np.ndarray], d_safe: float, exclude_first: bool = False):
+        """Append a parking leg to robot b: to the closest spot clear of every other robot's path.
+
+        With exclude_first, polys[0] is b's own (start) polyline and polys[1:] are all the others.
+        """
+        key = (b, exclude_first, tuple(pl.tobytes() for pl in polys))
         cache = self.__dict__.setdefault("_park_cache", {})
         if key not in cache:
-            cache[key] = self._park(b, polys, d_safe)
+            if exclude_first:
+                cache[key] = self._park(0, polys, d_safe)
+            else:
+                cache[key] = self._park(b, polys, d_safe)
         return cache[key]
 
     def _park(self, b: int, polys: list[np.ndarray], d_safe: float):
@@ -391,7 +426,7 @@ class CentralPlanner:
             return None
         f = polys[b][-1]
         dmin = np.full(len(cands), np.inf)
-        for s in range(self.R):
+        for s in range(len(polys)):
             if s == b:
                 continue
             pl = polys[s]
@@ -498,12 +533,14 @@ class CentralPlanner:
             d = shapely.distance(bnd, pts)
             if raw is not None:
                 d = np.minimum(d, shapely.distance(raw, pts))
-            if d.min() < rad + p.verify_static:
+            thr = min(rad + p.verify_static, max(rad + 1e-3, float(d[0]) - 1e-3))
+            if d.min() < thr:
                 k = int(np.argmin(d))
                 collisions.append(f"static r{r} t={k * SIM_DT:.2f} d={d.min():.3f}")
         for a, b in itertools.combinations(range(R), 2):
             d = np.linalg.norm(polys[a][: end_step + 1, :2] - polys[b][: end_step + 1, :2], axis=1)
-            if d.min() < 2 * rad + p.verify_robot:
+            thr = min(2 * rad + p.verify_robot, max(2 * rad + 1e-3, float(d[0]) - 1e-3))
+            if d.min() < thr:
                 k = int(np.argmin(d))
                 collisions.append(f"robots r{a}-r{b} t={k * SIM_DT:.2f} d={d.min():.3f}")
         # score

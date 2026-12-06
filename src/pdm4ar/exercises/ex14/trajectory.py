@@ -110,13 +110,30 @@ def arc_step(x, y, psi, v, w, dt):
     return x + R * (math.sin(psi1) - math.sin(psi)), y - R * (math.cos(psi1) - math.cos(psi)), psi1
 
 
-def track_command(pose, target, kin: Kin, dt: float = DT_CMD) -> tuple[float, float]:
-    """Wheel speeds (omega_l, omega_r) that drive pose to target in one step (exact if feasible and no lateral
-    error): the heading change is spread over the step and the speed matches the arc chord."""
+POS_GAIN = 0.0  # blend between matching the target heading (0) and hitting the target position exactly (1)
+
+
+def track_command(pose, target, kin: Kin, dt: float = DT_CMD, k_pos: float | None = None) -> tuple[float, float]:
+    """Wheel speeds (omega_l, omega_r) that drive pose towards target in one step.
+
+    The heading change is spread over the step and the speed matches the arc chord (dead-beat if the
+    target is reachable by an arc). Part of the rotation is used to steer the chord through the target
+    position, which removes lateral errors that a pure heading match would keep forever.
+    """
+    k = POS_GAIN if k_pos is None else k_pos
     x, y, psi = pose
     xt, yt, psit = target
     dx, dy = xt - x, yt - y
     dpsi = float(wrap(psit - psi))
+    dist = math.hypot(dx, dy)
+    if k > 0 and dist > 0.02:
+        phi = math.atan2(dy, dx)
+        half = float(wrap(phi - psi))
+        if abs(half) > math.pi / 2:  # reverse driving
+            half = float(wrap(phi + math.pi - psi))
+        # only correct small lateral errors; large chord angles mean a deliberate turn (heading target rules)
+        if abs(half - dpsi / 2) < 0.25:
+            dpsi = dpsi + k * (2 * half - dpsi)
     psim = psi + dpsi / 2
     d_par = dx * math.cos(psim) + dy * math.sin(psim)
     h = dpsi / 2

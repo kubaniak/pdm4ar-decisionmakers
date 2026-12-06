@@ -60,6 +60,7 @@ def main(argv=None):
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("--json", type=Path, default=None, help="write {config: score} to this file")
     args = ap.parse_args(argv)
     from scenario_utils import PUBLIC
 
@@ -83,6 +84,10 @@ def main(argv=None):
         if args.verbose:
             print("    " + "\n    ".join(r["log"]))
     print(f"mean score {tot / max(1, len(res)):.2f}  bad={bad}/{len(res)}")
+    if args.json:
+        import json
+
+        args.json.write_text(json.dumps({r["name"]: (r.get("score"), r.get("valid"), r.get("time")) for r in res}))
 
 
 if __name__ == "__main__":

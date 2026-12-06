@@ -110,7 +110,8 @@ class Problem:
         self.allowed = []  # per goal: robots allowed to carry it
         for g in range(G):
             o = self.goal_owner[g]
-            self.allowed.append([o] if o >= 0 else list(range(R)))
+            cands = [o] if o >= 0 else list(range(R))
+            self.allowed.append([r for r in cands if self.robot_cap[r] > 0])
         self.earn = [self.goal_owner[g] != -2 for g in range(G)]
         self._cache: dict = {}
 
