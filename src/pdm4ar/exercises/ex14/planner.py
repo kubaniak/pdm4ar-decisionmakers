@@ -21,6 +21,7 @@ import shapely
 from shapely.geometry import LinearRing, LineString, Point, Polygon
 
 from pdm4ar.exercises.ex14.geometry import FreeSpace, Roadmap
+from pdm4ar.exercises.ex14.refine import Event, Refiner
 from pdm4ar.exercises.ex14.routing import DELIVERY_REWARD, Motion, Problem, solve
 from pdm4ar.exercises.ex14.timing import schedule
 from pdm4ar.exercises.ex14.trajectory import DT_CMD, DT_S, SIM_DT, Kin, nominal_from_polyline, rollout, sample_nominal
@@ -31,7 +32,10 @@ class PlannerParams:
     static_margin: float = 0.1  # extra clearance from static obstacles (on top of the robot radius)
     robot_margin: float = 0.12  # extra centre distance between robots (on top of 2 radii)
     goal_avoid_extra: float = 0.08  # paths not meant to pick a goal keep this far outside its polygon
-    cp_inset: float = 0.12  # delivery points lie this far inside the collection point
+    cp_inset: float = 0.12  # sampled delivery points lie this far inside the collection point
+    refine: bool = True  # move pickup / delivery points inside their discs and string-pull the polylines
+    goal_inset: float = 0.06  # refined pickup points stay this far inside the goal polygon
+    cp_inset_refined: float = 0.08
     n_cp_samples: int = 16
     route_budget: float = 6.0  # seconds of simulated annealing
     total_budget: float = 35.0  # seconds for the whole global planning
@@ -196,7 +200,8 @@ class CentralPlanner:
             goal_key.append(len(keys))
             keys.append(g.centre)
         cp_keys: list[list[int]] = []
-        for cp in w.cps:
+        self.key_cp = {}
+        for ci_, cp in enumerate(w.cps):
             ks = []
             cands = [cp.centre]
             rr = cp.radius - p.cp_inset
@@ -207,6 +212,7 @@ class CentralPlanner:
             if not free:
                 free = [cp.centre]
             for c in free:
+                self.key_cp[len(keys)] = ci_
                 ks.append(len(keys))
                 keys.append(np.asarray(c, float))
             cp_keys.append(ks)
@@ -248,6 +254,7 @@ class CentralPlanner:
             if ok_r and ok_c:
                 self.active_goals.append(gi)
         self.fs, self.rm, self.goal_key, self.cp_keys, self.flat_cp = fs, rm, goal_key, cp_keys, flat_cp
+        self.refiner = Refiner(fs, rm.goal_centres, rm.goal_avoid_radius, w.kin.v_max, w.kin.w_max)
         prob = Problem(
             rm=rm,
             robot_keys=list(range(self.R)),
@@ -266,24 +273,46 @@ class CentralPlanner:
     # -------------------------------------------------------------------- trajectories
     def robot_polyline(self, r: int, route: list[int], opt) -> np.ndarray:
         """Polyline of robot r for a route (problem goal indices) and the chosen batching option."""
-        prob, rm = self.prob, self.rm
+        prob, rm, w, p = self.prob, self.rm, self.w, self.p
         if not route:
-            return np.array([self.w.starts[r, :2]])
-        pts = [np.array([self.w.starts[r, :2]])]
+            return np.array([w.starts[r, :2]])
+        pts = [np.array([w.starts[r, :2]])]
+        events = [None]
         prev = prob.robot_keys[r]
         ends = {j: s for (i, j), s in zip(opt.batches, opt.vias)}
+
+        def add(leg_pts, ev):
+            mid = leg_pts[1:]
+            pts.append(mid)
+            events.extend([None] * (len(mid) - 1) + [ev])
+
         for k, g in enumerate(route):
             gk = prob.goal_keys[g]
-            pts.append(rm.leg(prev, gk).pts[1:])
+            gw = self.active_goals[g]
+            goal = w.goals[gw]
+            add(rm.leg(prev, gk).pts, Event(goal.centre, goal.radius - p.goal_inset, gw))
             prev = gk
             if k in ends:
                 sk = prob.cp_keys[ends[k]]
-                pts.append(rm.leg(prev, sk).pts[1:])
+                cp = w.cps[self.key_cp[sk]]
+                add(rm.leg(prev, sk).pts, Event(cp.centre, cp.radius - p.cp_inset_refined, -1))
                 prev = sk
-        return np.vstack(pts)
+        poly = np.vstack(pts)
+        if p.refine and len(poly) > 1:
+            poly, _ = self.refiner.refine(poly, events, float(w.starts[r, 2]))
+        return poly
+
+    def event_flags(self, poly: np.ndarray) -> np.ndarray:
+        """Vertices inside a goal or collection point disc (pickup / delivery points)."""
+        flags = np.zeros(len(poly), bool)
+        for d in [*self.w.goals, *self.w.cps]:
+            flags |= np.linalg.norm(poly - d.centre, axis=1) < d.radius
+        return flags
 
     def nominal(self, r: int, poly: np.ndarray) -> np.ndarray:
-        times, poses = nominal_from_polyline(poly, float(self.w.starts[r, 2]), self.w.kin)
+        times, poses = nominal_from_polyline(
+            poly, float(self.w.starts[r, 2]), self.w.kin, align=self.event_flags(poly)
+        )
         return sample_nominal(times, poses, DT_S)
 
     # -------------------------------------------------------------------- coordination

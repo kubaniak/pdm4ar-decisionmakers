@@ -44,11 +44,15 @@ class Kin:
         return r * (wl + wr) / 2, r * (wr - wl) / L
 
 
-def nominal_from_polyline(pts: np.ndarray, psi0: float, kin: Kin, final_psi: float | None = None):
+def nominal_from_polyline(
+    pts: np.ndarray, psi0: float, kin: Kin, final_psi: float | None = None, align=None, grid: float = DT_CMD
+):
     """Phases of a rotate-then-drive trajectory along pts, starting with heading psi0.
 
     Returns (times, poses) of the phase boundaries: piecewise linear interpolation of x, y and the *unwrapped*
     heading between consecutive boundaries reproduces the nominal trajectory exactly.
+    Vertices flagged in `align` are reached exactly at a multiple of `grid` (the segment before is slowed
+    down), so that the tracker, which only matches the reference every command step, really gets there.
     """
     pts = np.asarray(pts, float)
     times = [0.0]
@@ -69,7 +73,10 @@ def nominal_from_polyline(pts: np.ndarray, psi0: float, kin: Kin, final_psi: flo
             psi = psi + dpsi
             times.append(times[-1] + abs(dpsi) / kin.w_max)
             poses.append((pts[k, 0], pts[k, 1], psi))
-        times.append(times[-1] + ln / kin.v_max)
+        t_arr = times[-1] + ln / kin.v_max
+        if align is not None and align[k + 1]:
+            t_arr = math.ceil(t_arr / grid - 1e-9) * grid
+        times.append(t_arr)
         poses.append((pts[k + 1, 0], pts[k + 1, 1], psi))
         _ = forward
     if final_psi is not None:
