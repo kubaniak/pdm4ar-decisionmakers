@@ -34,13 +34,15 @@ class PlannerParams:
     goal_avoid_extra: float = 0.08  # paths not meant to pick a goal keep this far outside its polygon
     cp_inset: float = 0.12  # sampled delivery points lie this far inside the collection point
     refine: bool = True  # move pickup / delivery points inside their discs and string-pull the polylines
-    goal_inset: float = 0.06  # refined pickup points stay this far inside the goal polygon
-    cp_inset_refined: float = 0.08
+    goal_inset: float = 0.04  # refined pickup points stay this far inside the goal polygon
+    cp_inset_refined: float = 0.05
     n_cp_samples: int = 16
     route_budget: float = 4.0  # seconds of simulated annealing
     total_budget: float = 15.0  # seconds for the whole global planning (no penalty below 60 s)
     n_candidates: int = 6
     max_orders: int = 24
+    force_reactive: bool = False  # testing: skip coordination and use the reactive fallback
+    hard_budget: float = 45.0  # keep searching until then if no valid plan was found
     seed: int = 0
     max_time: float = 60.0
     verify_static: float = 0.02
@@ -584,14 +586,19 @@ class CentralPlanner:
             lens = [len(self._nominal_cached(r, polys[r])) for r in range(self.R)]
             pool.append({"ci": ci, "routes": routes, "pred": pred, "polys": polys,
                          "orders": self.orders(routes, lens, rng), "best": -np.inf, "done": False})
+        if p.force_reactive:
+            pool = []
         # phase 1: a few heuristic priority orders for every candidate
         for c in pool:
             for _ in range(min(3, math.factorial(self.R))):
                 if self.elapsed() > p.total_budget and self.best_plan is not None:
                     break
                 self._try_next_order(c)
-        # phase 2: more orders for the most promising candidates
-        while self.elapsed() < p.total_budget:
+        # phase 2: more orders for the most promising candidates (longer if nothing valid was found yet)
+        def has_valid():
+            return self.best_plan is not None and self.best_plan.outcome.valid
+
+        while self.elapsed() < p.total_budget or (not has_valid() and self.elapsed() < p.hard_budget):
             live = [c for c in pool if not c["done"]]
             if not live:
                 break
@@ -599,10 +606,16 @@ class CentralPlanner:
             self._try_next_order(c)
         best_plan = self.best_plan
         if best_plan is None:
-            # no coordinated plan: every robot follows its own route, later robots wait for earlier ones
+            # no coordinated plan at all: every robot gets its uncoordinated route and the agents run in
+            # "reactive" mode (they only advance along their reference when the next step is clear)
             routes, _ = cands[0]
-            refs = [np.repeat(w.starts[r][None], 3, axis=0) for r in range(self.R)]
-            best_plan = Plan([ref[0::2] for ref in refs], routes, None)
+            _, sel = prob.evaluate(routes)
+            targets = []
+            for r in range(self.R):
+                Q = self._nominal_cached(r, self.robot_polyline(r, routes[r], sel[r]))
+                targets.append(Q[0::2])
+            best_plan = Plan(targets, routes, None, {"mode": "reactive"})
+            self.log.append("no coordinated plan found: reactive fallback")
         best_plan.info["log"] = self.log
         self.log.append(
             f"chosen cand={best_plan.info.get('cand')} order={best_plan.info.get('order')} "
@@ -651,3 +664,10 @@ class CentralPlanner:
             if o not in seen:
                 seen.add(o)
                 yield list(o)
+        if R > 4:  # large fleets: keep sampling (the caller stops on time)
+            for _ in range(5000):
+                o = list(range(R))
+                rng.shuffle(o)
+                if tuple(o) not in seen:
+                    seen.add(tuple(o))
+                    yield o

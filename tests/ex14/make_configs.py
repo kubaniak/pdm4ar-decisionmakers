@@ -190,12 +190,41 @@ def make(n: int, out: Path, seed0: int = 0):
     return written
 
 
+
+
+def make_hard(n: int, out: Path, seed0: int = 0):
+    """Larger fleets / more goals than the public cases (robustness and planning-time checks)."""
+    out.mkdir(parents=True, exist_ok=True)
+    for k in range(n):
+        rng = random.Random(5000 + seed0 + k)
+        for attempt in range(30):
+            try:
+                cfg = generate_random_config(
+                    num_agents=rng.randint(6, 8), num_goals=rng.randint(14, 20), num_collection_points=rng.choice([2, 3, 4]),
+                    num_obstacles=rng.randint(8, 12), seed=seed0 * 100 + k * 13 + attempt,
+                    config_name=f"hardfree_{seed0 + k}",
+                )
+                break
+            except (RuntimeError, ValueError):
+                continue
+        save_config_to_yaml(cfg, out / f"hardfree_{seed0 + k}.yaml")
+        layout = [SHELVES_6, SHELVES_NARROW][k % 2]
+        cfg = layout_config(f"hardwh_{seed0 + k}", layout, 11.0, rng.randint(5, 6), rng.randint(8, 12), 3,
+                            seed=seed0 * 100 + 90 + k)
+        save_config_to_yaml(cfg, out / f"hardwh_{seed0 + k}.yaml")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=4, help="configs per family")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, default=HERE / "configs")
+    ap.add_argument("--hard", action="store_true", help="large fleets (6-8 robots, 14-20 goals) instead")
     args = ap.parse_args()
+    if args.hard:
+        make_hard(args.n, args.out, args.seed)
+        print(f"wrote {2 * args.n} hard configs to {args.out}")
+        return
     names = make(args.n, args.out, args.seed)
     print(f"wrote {len(names)} configs to {args.out}")
 

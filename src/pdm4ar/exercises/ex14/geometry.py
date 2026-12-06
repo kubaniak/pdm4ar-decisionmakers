@@ -341,22 +341,30 @@ class Roadmap:
         n = len(self.nodes)
         D = self.D_strict if strict else self.D_loose
         P = self.P_strict if strict else self.P_loose
+        gc = self.goal_centres
+        if strict and len(gc):
+            # goal discs containing an end point are that leg's own pickup: they may be crossed
+            own = (np.linalg.norm(gc - p, axis=1) < self.goal_avoid_radius) | (
+                np.linalg.norm(gc - q, axis=1) < self.goal_avoid_radius
+            )
+            gc = gc[~own]
+        strict_g = strict and len(gc) > 0
 
         def vis(a):
             if n == 0:
                 return np.zeros(0)
             ok = fs.segments_free(np.repeat(a[None], n, 0), self.nodes)
             d = np.linalg.norm(self.nodes - a, axis=1)
-            if strict and len(self.goal_centres):
-                cr = seg_point_dist(a[None, None, :], self.nodes[:, None, :], self.goal_centres[None, :, :])
+            if strict_g:
+                cr = seg_point_dist(a[None, None, :], self.nodes[:, None, :], gc[None, :, :])
                 ok &= ~(cr < self.goal_avoid_radius).any(axis=1)
             return np.where(ok, d, INF)
 
         direct = INF
         if fs.segments_free(ps[None], qs[None])[0]:
             ok = True
-            if strict and len(self.goal_centres):
-                ok = not (seg_point_dist(ps, qs, self.goal_centres) < self.goal_avoid_radius).any()
+            if strict_g:
+                ok = not (seg_point_dist(ps, qs, gc) < self.goal_avoid_radius).any()
             if ok:
                 direct = float(np.linalg.norm(qs - ps))
         best = direct
