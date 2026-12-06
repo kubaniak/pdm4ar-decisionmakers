@@ -1,0 +1,462 @@
+"""Centralised planning pipeline used by the global planner.
+
+1. free space + visibility roadmap between key points (robot starts, goals, collection-point samples)
+2. task allocation / sequencing by simulated annealing (routing.py)
+3. per robot a nominal rotate-and-drive trajectory along its route
+4. prioritised time-scaling so robots never come close to each other (timing.py)
+5. closed-loop rollout of the very tracker the agents run, exact replay of the pickup / delivery rules and of
+   the score; the best verified candidate is broadcast as a list of 0.1 s reference poses per robot.
+"""
+from __future__ import annotations
+
+import itertools
+import math
+import random
+import time
+from dataclasses import dataclass, field
+from typing import Mapping, Sequence
+
+import numpy as np
+import shapely
+from shapely.geometry import LinearRing, LineString, Point, Polygon
+
+from pdm4ar.exercises.ex14.geometry import FreeSpace, Roadmap
+from pdm4ar.exercises.ex14.routing import DELIVERY_REWARD, Motion, Problem, solve
+from pdm4ar.exercises.ex14.timing import schedule
+from pdm4ar.exercises.ex14.trajectory import DT_CMD, DT_S, SIM_DT, Kin, nominal_from_polyline, rollout, sample_nominal
+
+
+@dataclass
+class PlannerParams:
+    static_margin: float = 0.1  # extra clearance from static obstacles (on top of the robot radius)
+    robot_margin: float = 0.12  # extra centre distance between robots (on top of 2 radii)
+    goal_avoid_extra: float = 0.08  # paths not meant to pick a goal keep this far outside its polygon
+    cp_inset: float = 0.12  # delivery points lie this far inside the collection point
+    n_cp_samples: int = 16
+    route_budget: float = 6.0  # seconds of simulated annealing
+    total_budget: float = 35.0  # seconds for the whole global planning
+    n_candidates: int = 6
+    max_orders: int = 24
+    seed: int = 0
+    max_time: float = 60.0
+    verify_static: float = 0.02
+    verify_robot: float = 0.03
+
+
+@dataclass
+class GoalInfo:
+    gid: str
+    centre: np.ndarray
+    radius: float
+    value: float
+    owner: int  # -1 any, -2 nobody earns, else robot index
+    polygon: Polygon
+
+
+@dataclass
+class CPInfo:
+    cid: str
+    centre: np.ndarray
+    radius: float
+    polygon: Polygon
+
+
+@dataclass
+class World:
+    names: list[str]
+    starts: np.ndarray  # (R, 3)
+    caps: list[int]
+    kin: Kin
+    goals: list[GoalInfo]
+    cps: list[CPInfo]
+    boundary: Polygon
+    obstacles: list[Polygon]
+    max_time: float = 60.0
+
+
+def _disc_params(poly: Polygon) -> tuple[np.ndarray, float]:
+    c = poly.centroid
+    minx, miny, maxx, maxy = poly.bounds
+    return np.array([c.x, c.y]), 0.25 * ((maxx - minx) + (maxy - miny))
+
+
+def world_from_obs(obs) -> World:
+    """Build a World from Ex14InitSimGlobalObservations."""
+    names = list(obs.initial_states.keys())
+    starts = np.array([[s.x, s.y, s.psi] for s in (obs.initial_states[n] for n in names)], float)
+    caps = [int(obs.agent_capacities.get(n, 1)) if obs.agent_capacities else 1 for n in names]
+    io = obs.players_obs[names[0]]
+    g, p = io.model_geometry, io.model_params
+    kin = Kin(
+        wheelbase=float(g.wheelbase),
+        wheelradius=float(g.wheelradius),
+        omega_max=float(min(abs(p.omega_limits[0]), abs(p.omega_limits[1]))),
+        radius=float(g.radius),
+    )
+    boundary, obstacles = scenario_geometry(obs.dg_scenario)
+    goals = []
+    for gid, goal in (obs.shared_goals or {}).items():
+        c, r = _disc_params(goal.polygon)
+        owner_name = getattr(goal, "assigned_robot", None)
+        if owner_name is None:
+            owner = -1
+        elif owner_name in names:
+            owner = names.index(owner_name)
+        else:
+            owner = -2
+        goals.append(GoalInfo(gid, c, r, float(getattr(goal, "value", 0.0)), owner, goal.polygon))
+    cps = []
+    for cid, cp in (obs.collection_points or {}).items():
+        c, r = _disc_params(cp.polygon)
+        cps.append(CPInfo(cid, c, r, cp.polygon))
+    return World(names, starts, caps, kin, goals, cps, boundary, obstacles)
+
+
+def scenario_geometry(dg_scenario) -> tuple[Polygon, list[Polygon]]:
+    boundary = None
+    obstacles = []
+    for so in dg_scenario.static_obstacles:
+        shp = so.shape
+        if isinstance(shp, LinearRing):
+            poly = Polygon(shp)
+            if boundary is None or poly.area > boundary.area:
+                if boundary is not None:
+                    obstacles.append(boundary.exterior.buffer(0.01))
+                boundary = poly
+            else:
+                obstacles.append(shp.buffer(0.01))
+        elif isinstance(shp, Polygon):
+            obstacles.append(shp)
+        elif isinstance(shp, LineString):
+            obstacles.append(shp.buffer(0.01))
+        else:
+            obstacles.append(shp.buffer(0.01))
+    if boundary is None:
+        allg = shapely.unary_union([o for o in obstacles]) if obstacles else Point(0, 0)
+        boundary = allg.envelope.buffer(50)
+    return boundary, obstacles
+
+
+# ---------------------------------------------------------------------------------------------- results
+@dataclass
+class Outcome:
+    score: float
+    complete_time: float | None
+    delivered: list  # (robot, goal index, time)
+    collisions: list  # descriptions
+    distance: float
+    effort: float
+    problems: list = field(default_factory=list)  # unplanned pickups etc.
+
+    @property
+    def valid(self) -> bool:
+        return not self.collisions
+
+
+@dataclass
+class Plan:
+    targets: list[np.ndarray]  # per robot, (N_r+1, 3) reference poses at every command step
+    routes: list[list[int]]
+    outcome: Outcome | None
+    info: dict = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------------------------- planner
+class CentralPlanner:
+    def __init__(self, world: World, params: PlannerParams | None = None):
+        self.w = world
+        self.p = params or PlannerParams()
+        self.t0 = time.perf_counter()
+        self.log: list[str] = []
+        self.R = len(world.names)
+        self.G = len(world.goals)
+
+    def elapsed(self):
+        return time.perf_counter() - self.t0
+
+    # -------------------------------------------------------------------- geometry
+    def build_roadmap(self, margin: float):
+        w, p = self.w, self.p
+        fs = FreeSpace(w.boundary, w.obstacles, w.kin.radius + margin)
+        keys = [s[:2] for s in w.starts]
+        goal_key = []
+        for g in w.goals:
+            goal_key.append(len(keys))
+            keys.append(g.centre)
+        cp_keys: list[list[int]] = []
+        for cp in w.cps:
+            ks = []
+            cands = [cp.centre]
+            rr = cp.radius - p.cp_inset
+            if rr > 0.05:
+                for th in np.linspace(0, 2 * np.pi, p.n_cp_samples, endpoint=False):
+                    cands.append(cp.centre + rr * np.array([np.cos(th), np.sin(th)]))
+            free = [c for c in cands if fs.point_free(c)]
+            if not free:
+                free = [cp.centre]
+            for c in free:
+                ks.append(len(keys))
+                keys.append(np.asarray(c, float))
+            cp_keys.append(ks)
+        rm = Roadmap(
+            fs,
+            np.asarray(keys),
+            np.array([g.centre for g in w.goals]).reshape(-1, 2),
+            goal_key,
+            goal_avoid_radius=max([g.radius for g in w.goals], default=0.3) + p.goal_avoid_extra,
+        )
+        return fs, rm, goal_key, cp_keys
+
+    def make_problem(self):
+        w, p = self.w, self.p
+        best = None
+        for margin in (p.static_margin, 0.06, 0.03, 0.01):
+            fs, rm, goal_key, cp_keys = self.build_roadmap(margin)
+            flat_cp = [k for ks in cp_keys for k in ks]
+            n_bad = 0
+            for gi, g in enumerate(w.goals):
+                allowed = [g.owner] if g.owner >= 0 else list(range(self.R))
+                ok_r = any(np.isfinite(rm.dist[i, goal_key[gi]]) for i in allowed)
+                ok_c = any(np.isfinite(rm.dist[goal_key[gi], k]) for k in flat_cp)
+                n_bad += not (ok_r and ok_c)
+            if best is None or n_bad < best[0]:
+                best = (n_bad, margin, fs, rm, goal_key, cp_keys)
+            if n_bad == 0:
+                break
+        n_bad, margin, fs, rm, goal_key, cp_keys = best
+        self.margin = margin
+        self.log.append(f"roadmap margin={margin} unreachable={n_bad} nodes={len(fs.nodes)} t={self.elapsed():.2f}")
+        flat_cp = [k for ks in cp_keys for k in ks]
+        # goals that cannot be served are left out of the routing problem
+        self.active_goals = []
+        for gi, g in enumerate(w.goals):
+            allowed = [g.owner] if g.owner >= 0 else list(range(self.R))
+            ok_r = any(np.isfinite(rm.dist[i, goal_key[gi]]) for i in allowed)
+            ok_c = any(np.isfinite(rm.dist[goal_key[gi], k]) for k in flat_cp)
+            if ok_r and ok_c:
+                self.active_goals.append(gi)
+        self.fs, self.rm, self.goal_key, self.cp_keys, self.flat_cp = fs, rm, goal_key, cp_keys, flat_cp
+        prob = Problem(
+            rm=rm,
+            robot_keys=list(range(self.R)),
+            robot_psi=[float(s[2]) for s in w.starts],
+            robot_cap=list(w.caps),
+            goal_keys=[goal_key[g] for g in self.active_goals],
+            goal_values=[w.goals[g].value for g in self.active_goals],
+            goal_owner=[w.goals[g].owner for g in self.active_goals],
+            cp_keys=flat_cp,
+            max_time=w.max_time,
+            motion=Motion(w.kin.v_max, w.kin.w_max),
+        )
+        self.prob = prob
+        return prob
+
+    # -------------------------------------------------------------------- trajectories
+    def robot_polyline(self, r: int, route: list[int], opt) -> np.ndarray:
+        """Polyline of robot r for a route (problem goal indices) and the chosen batching option."""
+        prob, rm = self.prob, self.rm
+        if not route:
+            return np.array([self.w.starts[r, :2]])
+        pts = [np.array([self.w.starts[r, :2]])]
+        prev = prob.robot_keys[r]
+        ends = {j: s for (i, j), s in zip(opt.batches, opt.vias)}
+        for k, g in enumerate(route):
+            gk = prob.goal_keys[g]
+            pts.append(rm.leg(prev, gk).pts[1:])
+            prev = gk
+            if k in ends:
+                sk = prob.cp_keys[ends[k]]
+                pts.append(rm.leg(prev, sk).pts[1:])
+                prev = sk
+        return np.vstack(pts)
+
+    def nominal(self, r: int, poly: np.ndarray) -> np.ndarray:
+        times, poses = nominal_from_polyline(poly, float(self.w.starts[r, 2]), self.w.kin)
+        return sample_nominal(times, poses, DT_S)
+
+    # -------------------------------------------------------------------- coordination
+    def coordinate(self, Qs: list[np.ndarray], order: Sequence[int]):
+        """Schedule robots in priority order. Returns executed half-step trajectories or None."""
+        d_safe = 2 * self.w.kin.radius + self.p.robot_margin
+        execd: dict[int, np.ndarray] = {}
+        for r in order:
+            seq = schedule(Qs[r], [execd[o] for o in execd], d_safe)
+            if seq is None:
+                return None, r
+            execd[r] = Qs[r][seq]
+        return [execd[r] for r in range(self.R)], None
+
+    # -------------------------------------------------------------------- verification
+    def verify(self, refs: list[np.ndarray]):
+        """Closed-loop rollout of all robots and exact replay of pickups / deliveries / score."""
+        w, p = self.w, self.p
+        targets = [ref[0::2] for ref in refs]  # reference poses at command steps
+        n_steps = int(round(w.max_time / DT_CMD)) + 1
+        polys, cmds = [], []
+        for r in range(self.R):
+            pz, cm = rollout(w.starts[r], targets[r], w.kin, n_steps=n_steps)
+            polys.append(pz)
+            cmds.append(cm)
+        out = self.simulate_events(polys, cmds)
+        return targets, polys, cmds, out
+
+    def simulate_events(self, polys, cmds) -> Outcome:
+        w, p = self.w, self.p
+        R = self.R
+        n = len(polys[0]) - 1
+        xy = [pz[1:, :2] for pz in polys]  # state after each sim step
+        # inside flags
+        g_in = [[shapely.contains_xy(g.polygon, xy[r][:, 0], xy[r][:, 1]) for g in w.goals] for r in range(R)]
+        c_in = [
+            np.any([shapely.contains_xy(c.polygon, xy[r][:, 0], xy[r][:, 1]) for c in w.cps], axis=0)
+            if w.cps
+            else np.zeros(n, bool)
+            for r in range(R)
+        ]
+        any_g = [np.any(g_in[r], axis=0) if w.goals else np.zeros(n, bool) for r in range(R)]
+        steps = sorted(set(np.nonzero(np.any(any_g, axis=0) | np.any(c_in, axis=0))[0].tolist()))
+        collected = [False] * len(w.goals)
+        inventory = [[] for _ in range(R)]
+        delivered = []
+        n_deliv_goals = 0
+        complete_step = None
+        problems = []
+        for i in steps:
+            t = (i + 1) * SIM_DT
+            if t > w.max_time + 1e-9:
+                break
+            for r in range(R):
+                inv = inventory[r]
+                for gi in range(len(w.goals)):
+                    if len(inv) >= w.caps[r]:
+                        break
+                    if not collected[gi] and g_in[r][gi][i]:
+                        collected[gi] = True
+                        inv.append(gi)
+                if inv and c_in[r][i]:
+                    for gi in inv:
+                        delivered.append((r, gi, t))
+                    n_deliv_goals += len(inv)
+                    inv.clear()
+            if n_deliv_goals == len(w.goals) and len(w.goals) > 0:
+                complete_step = i
+                break
+        # termination step
+        if len(w.goals) == 0:
+            end_step = 0
+        elif complete_step is not None:
+            end_step = complete_step + 1
+        else:
+            end_step = min(n, int(round(w.max_time / SIM_DT)) + 1)
+        T_end = end_step * SIM_DT
+        # collisions (static and between robots) up to the end
+        collisions = []
+        rad = w.kin.radius
+        raw = shapely.unary_union(w.obstacles) if w.obstacles else None
+        bnd = w.boundary.exterior
+        for r in range(R):
+            pts = shapely.points(polys[r][: end_step + 1, :2])
+            d = shapely.distance(bnd, pts)
+            if raw is not None:
+                d = np.minimum(d, shapely.distance(raw, pts))
+            if d.min() < rad + p.verify_static:
+                k = int(np.argmin(d))
+                collisions.append(f"static r{r} t={k * SIM_DT:.2f} d={d.min():.3f}")
+        for a, b in itertools.combinations(range(R), 2):
+            d = np.linalg.norm(polys[a][: end_step + 1, :2] - polys[b][: end_step + 1, :2], axis=1)
+            if d.min() < 2 * rad + p.verify_robot:
+                k = int(np.argmin(d))
+                collisions.append(f"robots r{a}-r{b} t={k * SIM_DT:.2f} d={d.min():.3f}")
+        # score
+        score = 0.0
+        n_ok = 0
+        for r, gi, t in delivered:
+            g = w.goals[gi]
+            if g.owner == -1 or g.owner == r:
+                n_ok += 1
+                score += DELIVERY_REWARD + g.value * max(0.2, 1.0 - t / w.max_time)
+        dist = 0.0
+        eff = 0.0
+        n_cmd = int(math.ceil(T_end / DT_CMD - 1e-9))
+        for r in range(R):
+            seg = np.diff(polys[r][: end_step + 1, :2], axis=0)
+            dist += float(np.linalg.norm(seg, axis=1).sum())
+            eff += float(np.abs(cmds[r][:n_cmd]).sum() * DT_CMD)
+        score -= 0.5 * dist + 0.01 * eff
+        if complete_step is not None:
+            score += 10.0 * (w.max_time - T_end)
+        score -= 500 * len({c.split()[1] for c in collisions})
+        return Outcome(score, T_end if complete_step is not None else None, delivered, collisions, dist, eff, problems)
+
+    # -------------------------------------------------------------------- main
+    def plan(self) -> Plan:
+        w, p = self.w, self.p
+        if self.G == 0 or not w.cps:
+            refs = [np.repeat(w.starts[r][None], 3, axis=0) for r in range(self.R)]
+            return Plan([ref[0::2] for ref in refs], [[] for _ in range(self.R)], None, {"log": self.log})
+        prob = self.make_problem()
+        cands = solve(prob, time_budget=p.route_budget, seed=p.seed, keep=p.n_candidates)
+        self.log.append(f"routing: {len(cands)} candidates, best predicted {cands[0][1]:.1f} t={self.elapsed():.2f}")
+        best_plan: Plan | None = None
+        rng = random.Random(p.seed)
+        for ci, (routes, pred) in enumerate(cands):
+            if self.elapsed() > p.total_budget * 0.8 and best_plan is not None:
+                break
+            _, sel = prob.evaluate(routes)
+            if sel is None:
+                continue
+            Qs = []
+            for r in range(self.R):
+                poly = self.robot_polyline(r, routes[r], sel[r])
+                Qs.append(self.nominal(r, poly))
+            for order in self.orders(routes, Qs, rng):
+                if self.elapsed() > p.total_budget and best_plan is not None:
+                    break
+                refs, failed = self.coordinate(Qs, order)
+                if refs is None:
+                    continue
+                targets, polys, cmds, out = self.verify(refs)
+                if best_plan is None or (out.valid, out.score) > (
+                    best_plan.outcome.valid,
+                    best_plan.outcome.score,
+                ):
+                    best_plan = Plan(targets, routes, out, {"order": list(order), "cand": ci, "pred": pred})
+        if best_plan is None:
+            # no coordinated plan: every robot follows its own route, later robots wait for earlier ones
+            routes, _ = cands[0]
+            refs = [np.repeat(w.starts[r][None], 3, axis=0) for r in range(self.R)]
+            best_plan = Plan([ref[0::2] for ref in refs], routes, None)
+        best_plan.info["log"] = self.log
+        self.log.append(
+            f"chosen cand={best_plan.info.get('cand')} order={best_plan.info.get('order')} "
+            f"score={best_plan.outcome.score if best_plan.outcome else None} t={self.elapsed():.2f}"
+        )
+        return best_plan
+
+    def orders(self, routes, Qs, rng):
+        R = self.R
+        lens = [len(Q) for Q in Qs]
+        seen = set()
+        base = [
+            sorted(range(R), key=lambda r: (len(routes[r]) > 0, -lens[r])),  # idle first, then longest
+            sorted(range(R), key=lambda r: (len(routes[r]) > 0, lens[r])),
+            list(range(R)),
+        ]
+        for o in base:
+            t = tuple(o)
+            if t not in seen:
+                seen.add(t)
+                yield o
+        if R <= 4:
+            perms = list(itertools.permutations(range(R)))
+            rng.shuffle(perms)
+        else:
+            perms = []
+            for _ in range(self.p.max_orders):
+                o = list(range(R))
+                rng.shuffle(o)
+                perms.append(tuple(o))
+        for o in perms[: self.p.max_orders]:
+            if o not in seen:
+                seen.add(o)
+                yield list(o)
